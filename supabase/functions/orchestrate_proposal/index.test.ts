@@ -89,6 +89,7 @@ beforeEach(async () => {
       ALLOWED_ORIGIN: "*",
       SUPABASE_URL: "http://localhost:54321",
       SUPABASE_SERVICE_ROLE_KEY: "service-role-key",
+      CRON_SECRET: "cron-secret",
       SB_JWT_ISSUER: "http://localhost:54321/auth/v1",
       DISCORD_BOT_TOKEN: "",
       DISCORD_CHANNEL_ID: "",
@@ -164,6 +165,27 @@ describe("orchestrate_proposal", () => {
     const res = await handler(
       makePostRequest({ deal_id: 1 }, forgedServiceRoleToken),
     );
+    expect(res.status).toBe(401);
+    expect(mockFrom).not.toHaveBeenCalledWith("deals");
+  });
+
+  // The DB trigger authenticates with the cron secret from Vault.
+  function makeCronRequest(body: unknown, secret: string) {
+    return new Request("http://localhost/orchestrate_proposal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-cron-secret": secret },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it("lets the DB trigger through with the right cron secret", async () => {
+    const res = await handler(makeCronRequest({}, "cron-secret"));
+    expect(res.status).toBe(400);
+    expect(mockGetUser).not.toHaveBeenCalled();
+  });
+
+  it("rejects a wrong cron secret", async () => {
+    const res = await handler(makeCronRequest({ deal_id: 1 }, "wrong-secret"));
     expect(res.status).toBe(401);
     expect(mockFrom).not.toHaveBeenCalledWith("deals");
   });

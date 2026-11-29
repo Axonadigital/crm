@@ -15,7 +15,8 @@ function isRetryableAuthError(error: { name?: string; status?: number }) {
 /**
  * Släpper bara igenom två sorters anropare:
  * - servern själv: databasens pg_net-triggers och andra edge functions, som
- *   skickar en av serverns nycklar som Bearer-token,
+ *   skickar en av serverns nycklar som Bearer-token, eller cron-hemligheten
+ *   (Vault `cron_secret` = edge `CRON_SECRET`) i `x-cron-secret`,
  * - en inloggad teammedlem: giltig användar-JWT och en aktiv rad i `sales`.
  *
  * Returnerar ett felsvar (401/403) som anroparen ska skicka vidare oförändrat.
@@ -25,6 +26,12 @@ function isRetryableAuthError(error: { name?: string; status?: number }) {
 export async function authorizeServerOrTeamUser(
   req: Request,
 ): Promise<CallerAuth | Response> {
+  const cronSecret = Deno.env.get("CRON_SECRET");
+  const providedCronSecret = req.headers.get("x-cron-secret") ?? "";
+  if (cronSecret && isServerKey(providedCronSecret, [cronSecret])) {
+    return { kind: "server" };
+  }
+
   const token = (req.headers.get("authorization") ?? "").replace(
     /^Bearer\s+/i,
     "",
