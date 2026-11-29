@@ -95,3 +95,51 @@ jobs:
 
             - name: 🔨 Build
               run: npm run build
+
+    # Databastester (pgTAP) mot en lokal Supabase i runnern. Låser fast
+    # säkerhetsfixarna 2026-11-29 och spärrarna T-24/T-25 för nya tabeller och
+    # funktioner. Ingen hemlighet behövs och inget anrop görs mot produktion.
+    # Se supabase/tests/README.md.
+    test-db:
+        name: 🧪 Database tests (pgTAP)
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        if: ${{ !github.event.pull_request.draft || github.event_name == 'push' }}
+        steps:
+            - name: 📥 Checkout repo
+              uses: actions/checkout@v4
+
+            - name: ⚙️ Setup Supabase CLI
+              uses: supabase/setup-cli@v1
+              with:
+                  version: 2.95.4
+
+            # Två migrationsfiler delar versionsnummer 20260817120000, vilket
+            # gör att `supabase start` stoppar på schema_migrations_pkey. Filerna
+            # i repot ändras inte (historiken matchar inte prod, se
+            # supabase/tests/README.md). I CI döps den andra filen om i
+            # utcheckningen så att den körs direkt efter. Steget fallerar om
+            # någon ANNAN dubblett dyker upp, så att den inte göms.
+            - name: 🩹 Work around duplicate migration version (CI only)
+              run: |
+                  set -euo pipefail
+                  cd supabase/migrations
+                  known=20260817120000_feedback_images_and_edit.sql
+                  if [ -f "$known" ]; then
+                      mv "$known" 20260817120001_feedback_images_and_edit.sql
+                  fi
+                  dups=$(ls *.sql | cut -d_ -f1 | sort | uniq -d)
+                  if [ -n "$dups" ]; then
+                      echo "::error::Duplicate migration versions: $dups"
+                      exit 1
+                  fi
+
+            - name: 🐘 Start local Supabase
+              run: supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor,realtime,storage-api,postgres-meta
+
+            - name: 🧪 Run pgTAP tests
+              run: supabase test db
+
+            - name: 🛑 Stop local Supabase
+              if: always()
+              run: supabase stop --no-backup
