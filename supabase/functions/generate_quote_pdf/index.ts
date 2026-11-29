@@ -1,8 +1,8 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
-import { UserMiddleware } from "../_shared/authentication.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import { buildStylesheet, buildScript } from "../_shared/premiumStyles.ts";
 import { buildEditorScript } from "../_shared/quoteEditorScript.ts";
 import { resolveReferenceProjects } from "../_shared/premiumQuoteReferences.ts";
@@ -80,11 +80,15 @@ const DEFAULT_REFERENCES: ReferenceProject[] = [
 
 Deno.serve(async (req: Request) =>
   OptionsMiddleware(req, async (req) => {
-    // Auth handled by Kong (verify_jwt in config.toml) or by calling edge function
+    // verify_jwt is false for this function, so the gateway checks nothing.
+    // Callers: the CRM (team member JWT) and other edge functions (server key).
     {
       if (req.method !== "POST") {
         return createErrorResponse(405, "Method Not Allowed");
       }
+
+      const caller = await authorizeServerOrTeamUser(req);
+      if (caller instanceof Response) return caller;
 
       try {
         const { quote_id } = await req.json();
@@ -457,8 +461,7 @@ function buildPremiumTemplate(d: PremiumTemplateData): string {
   const packageSectionTitle = d.sections.package_section_title as string;
   const packageSectionText = d.sections.package_section_text as string;
   const priceSummaryBullets = d.sections.price_summary_bullets as
-    | string[]
-    | undefined;
+    string[] | undefined;
 
   // Kat. B copy keys — guaranteed present after normalizePremiumSections().
   const upgradeBenefitsTitle = d.sections.upgrade_benefits_title as string;
@@ -488,11 +491,7 @@ function buildPremiumTemplate(d: PremiumTemplateData): string {
       (d.sections.recurring_amount as number | null | undefined) ?? null,
     recurringInterval:
       (d.sections.recurring_interval as
-        | "monthly"
-        | "quarterly"
-        | "yearly"
-        | null
-        | undefined) ?? null,
+        "monthly" | "quarterly" | "yearly" | null | undefined) ?? null,
   };
 
   // 9. Terms & Signature

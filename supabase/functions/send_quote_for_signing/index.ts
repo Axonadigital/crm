@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import { getDocuSealBaseUrl } from "../_shared/serviceEndpoints.ts";
 import {
   createSigningSubmission,
@@ -16,29 +17,10 @@ Deno.serve(async (req: Request) =>
     if (req.method !== "POST")
       return createErrorResponse(405, "Method Not Allowed");
 
-    const authHeader = req.headers.get("authorization") || "";
-    const token = authHeader.replace("Bearer ", "");
-    if (!token) return createErrorResponse(401, "Missing authorization token");
-
-    let isServiceRole = false;
-    try {
-      const payloadB64 = token.split(".")[1];
-      if (payloadB64) {
-        const payload = JSON.parse(atob(payloadB64));
-        isServiceRole = payload.role === "service_role";
-      }
-    } catch {
-      /* not a JWT */
-    }
-
-    if (!isServiceRole) {
-      try {
-        const { data: userData } = await supabaseAdmin.auth.getUser(token);
-        if (!userData?.user) return createErrorResponse(401, "Unauthorized");
-      } catch {
-        return createErrorResponse(401, "Unauthorized");
-      }
-    }
+    // A server key or a logged-in team member. The token's role claim is
+    // never trusted on its own: it is not verified.
+    const caller = await authorizeServerOrTeamUser(req);
+    if (caller instanceof Response) return caller;
 
     try {
       let body: unknown;
