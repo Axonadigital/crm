@@ -25,7 +25,7 @@ stängs de gamla av. Avstängningen går att ångra i panelen.
 | Var | Variabel | Nyckel | Byts till |
 |---|---|---|---|
 | Edge functions (sätts av Supabase) | `SUPABASE_SERVICE_ROLE_KEY` | service_role | `SUPABASE_SECRET_KEYS["default"]` (sätts också av Supabase) — kräver kodändring, se 1.2 |
-| Vault | `service_role_key` | service_role | ny secret-nyckel `db-triggers` |
+| Vault | `service_role_key` | service_role | **används inte längre** — se 1.3 |
 | VPS (`~/axona-brain/.env`, PM2-miljön) | `SUPABASE_SERVICE_ROLE_KEY` | service_role | ny secret-nyckel `vps` |
 | Mission Control (Vercel, prod + preview) | `SUPABASE_SERVICE_ROLE_KEY` | service_role | ny secret-nyckel `mission-control` |
 | Mission Control lokalt (`~/mission-control/.env.local`, läses även av `content-video/scripts/studio_till_mc.py`) | `SUPABASE_SERVICE_ROLE_KEY` | service_role | samma som raden ovan |
@@ -36,7 +36,7 @@ stängs de gamla av. Avstängningen går att ångra i panelen.
 En nyckel per system gör att nästa läcka bara kräver ett byte.
 
 ### 1.1 Skapa nya nycklar (Supabase-panelen → Settings → API Keys)
-- Secret keys: skapa `vps`, `mission-control` och `db-triggers` (`default` finns redan).
+- Secret keys: skapa `vps` och `mission-control` (`default` finns redan).
 - Publishable: `default` finns redan.
 
 ### 1.2 Edge functions (kod, Claude gör det)
@@ -46,10 +46,12 @@ med den gamla nyckeln som reserv tills den är avstängd. Funktionernas
 inloggningskontroll (`_shared/serverKeys.ts`) godtar redan båda sorterna.
 Deploy via `/safe-deploy`.
 
-### 1.3 Vault (Claude gör det, med godkännande)
-Byt värdet i `service_role_key` mot `db-triggers`-nyckeln. Triggern
-`trigger_proposal_generation` skickar den som Bearer-token till
-`orchestrate_proposal`, som godtar alla serverns nycklar.
+### 1.3 Vault (klart 2026-11-29)
+Triggern `trigger_proposal_generation` skickar sedan migration
+`20261129210000_proposal_trigger_cron_secret` Vault `cron_secret` i
+`x-cron-secret` i stället för `service_role_key`. Vault `service_role_key`
+(den läckta nyckeln) används därför inte av något. Radera den i Vault när
+legacy-nycklarna stängs av.
 
 ### 1.4 VPS (Rasmus eller Isak)
 ```bash
