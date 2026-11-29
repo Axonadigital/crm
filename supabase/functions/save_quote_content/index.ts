@@ -3,6 +3,7 @@ import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { AuthMiddleware, UserMiddleware } from "../_shared/authentication.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
 import { getUserSale } from "../_shared/getUserSale.ts";
 import {
   reportValidationFailure,
@@ -123,7 +124,6 @@ Deno.serve(async (req: Request) =>
         }
 
         const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-        const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
         async function regeneratePdf(
           qid: number | string,
@@ -135,7 +135,7 @@ Deno.serve(async (req: Request) =>
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
-                  Authorization: `Bearer ${serviceKey}`,
+                  ...serverKeyHeaders(getServiceKey(Deno.env)),
                 },
                 body: JSON.stringify({ quote_id: qid }),
               },

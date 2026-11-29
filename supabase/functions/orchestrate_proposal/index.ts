@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
 import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import {
   buildCallLogsContext,
@@ -146,9 +147,6 @@ Deno.serve(async (req: Request) =>
     // The token's role claim is never trusted on its own: it is not verified.
     const caller = await authorizeServerOrTeamUser(req);
     if (caller instanceof Response) return caller;
-
-    // Server key for internal edge function calls
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
     let payload: DealPayload;
     try {
@@ -525,7 +523,7 @@ Deno.serve(async (req: Request) =>
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${serviceRoleKey}`,
+              ...serverKeyHeaders(getServiceKey(Deno.env)),
             },
             body: JSON.stringify({ quote_id: quote.id }),
           }),

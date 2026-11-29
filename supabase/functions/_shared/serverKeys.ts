@@ -12,19 +12,52 @@
 
 type EnvReader = { get(name: string): string | undefined };
 
-function parseSecretKeys(raw: string | undefined): string[] {
-  if (!raw) return [];
+/** Läser `SUPABASE_SECRET_KEYS` (JSON-objekt namn → nyckel). Ogiltigt värde ger {}. */
+function parseSecretKeyMap(raw: string | undefined): Record<string, string> {
+  if (!raw) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return [];
+      return {};
     }
-    return Object.values(parsed).filter(
-      (value): value is string => typeof value === "string" && value !== "",
+    return Object.fromEntries(
+      Object.entries(parsed).filter(
+        (entry): entry is [string, string] =>
+          typeof entry[1] === "string" && entry[1] !== "",
+      ),
     );
   } catch {
-    return [];
+    return {};
   }
+}
+
+function parseSecretKeys(raw: string | undefined): string[] {
+  return Object.values(parseSecretKeyMap(raw));
+}
+
+/**
+ * Nyckeln som edge functions själva använder (admin-klienten och anrop till
+ * andra functions). Den nya `SUPABASE_SECRET_KEYS["default"]` föredras; den
+ * äldre `SUPABASE_SERVICE_ROLE_KEY` är reserv tills legacy-nycklarna stängs av.
+ */
+export function getServiceKey(env: EnvReader): string {
+  const secret = parseSecretKeyMap(env.get("SUPABASE_SECRET_KEYS")).default;
+  if (secret) return secret;
+  const legacy = env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (legacy) return legacy;
+  throw new Error(
+    'Ingen servernyckel: varken SUPABASE_SECRET_KEYS["default"] eller SUPABASE_SERVICE_ROLE_KEY är satt',
+  );
+}
+
+/**
+ * Headers för anrop från en function till en annan med servernyckeln.
+ * sb_secret-nycklar är inte JWT:er, så nyckeln skickas även som `apikey`
+ * (så känner Supabase-gatewayen igen dem). Mottagaren kontrollerar
+ * Bearer-token mot `collectServerKeys`.
+ */
+export function serverKeyHeaders(key: string): Record<string, string> {
+  return { Authorization: `Bearer ${key}`, apikey: key };
 }
 
 export function collectServerKeys(env: EnvReader): string[] {

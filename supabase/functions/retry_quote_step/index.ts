@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
 import { getDocuSealBaseUrl } from "../_shared/serviceEndpoints.ts";
 import {
   createSigningSubmission,
@@ -146,15 +147,13 @@ Deno.serve(async (req: Request) =>
           },
           async () => {
             const supabaseUrl = Deno.env.get("SUPABASE_URL") || "";
-            const serviceRoleKey =
-              Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
             const pdfResponse = await fetch(
               `${supabaseUrl}/functions/v1/generate_quote_pdf`,
               {
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
-                  Authorization: `Bearer ${serviceRoleKey}`,
+                  ...serverKeyHeaders(getServiceKey(Deno.env)),
                 },
                 body: JSON.stringify({ quote_id: quoteId }),
               },

@@ -340,129 +340,154 @@ describe("orchestrate_proposal", () => {
     expect(dealUpdate?.data).toEqual({ stage: "opportunity" });
   });
 
-  it("creates quote and returns success on valid deal", async () => {
-    const aiSections = {
-      summary_pitch: "Great pitch",
-      highlight_cards: [],
-      problem_cards: [],
-      design_demo_description: null,
-      package_includes: [],
-      proposal_body: "Proposal text",
-    };
-
-    mockFrom.mockImplementation((table: string) => {
-      const chain: Record<string, unknown> = {
-        select: () => chain,
-        eq: () => chain,
-        match: () => chain,
-        not: () => chain,
-        order: () => chain,
-        limit: () => chain,
-        single: () => {
-          if (table === "deals") {
-            return Promise.resolve({
-              data: {
-                id: 1,
-                name: "Ny hemsida",
-                company_id: 10,
-                contact_ids: [100],
-                sales_id: 1,
-                amount: 50000,
-                category: "webb-hemsida",
-                companies: {
-                  id: 10,
-                  name: "Acme AB",
-                  sector: "Bygg",
-                  description: "Byggföretag",
-                  industry: "Construction",
-                },
-              },
-              error: null,
-            });
-          }
-          if (table === "contacts") {
-            return Promise.resolve({
-              data: {
-                id: 100,
-                first_name: "Anna",
-                last_name: "Andersson",
-                email_jsonb: [{ email: "anna@acme.se" }],
-              },
-              error: null,
-            });
-          }
-          if (table === "meeting_transcriptions") {
-            return Promise.resolve({ data: null, error: null });
-          }
-          if (table === "configuration") {
-            return Promise.resolve({
-              data: { config: { currency: "SEK", sellerCompany: {} } },
-              error: null,
-            });
-          }
-          if (table === "quotes") {
-            return Promise.resolve({
-              data: {
-                id: 42,
-                approval_token: "abc-123",
-                quote_number: "Q-42",
-              },
-              error: null,
-            });
-          }
-          return Promise.resolve({ data: null, error: null });
-        },
-        insert: () => ({
-          select: () => ({
-            single: () => {
-              if (table === "quotes") {
-                return Promise.resolve({
-                  data: { id: 42 },
-                  error: null,
-                });
-              }
-              return Promise.resolve({ data: null, error: null });
-            },
-          }),
-        }),
-        update: () => ({
-          eq: () => Promise.resolve({ error: null }),
-        }),
+  it.each([
+    ["legacy key only", {}, "service-role-key"],
+    [
+      "new secret key set",
+      { SUPABASE_SECRET_KEYS: JSON.stringify({ default: "sb_secret_new" }) },
+      "sb_secret_new",
+    ],
+  ] as const)(
+    "creates quote and returns success on valid deal (%s)",
+    async (_label, extraEnv: Record<string, string>, expectedPdfKey) => {
+      const baseEnv = mockEnvGet.getMockImplementation();
+      mockEnvGet.mockImplementation(
+        (key: string) => extraEnv[key] ?? baseEnv?.(key),
+      );
+      const aiSections = {
+        summary_pitch: "Great pitch",
+        highlight_cards: [],
+        problem_cards: [],
+        design_demo_description: null,
+        package_includes: [],
+        proposal_body: "Proposal text",
       };
-      return chain;
-    });
 
-    // Claude API response
-    mockFetch.mockImplementation((url: string) => {
-      if (typeof url === "string" && url.includes("anthropic")) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              content: [{ text: JSON.stringify(aiSections) }],
+      mockFrom.mockImplementation((table: string) => {
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          match: () => chain,
+          not: () => chain,
+          order: () => chain,
+          limit: () => chain,
+          single: () => {
+            if (table === "deals") {
+              return Promise.resolve({
+                data: {
+                  id: 1,
+                  name: "Ny hemsida",
+                  company_id: 10,
+                  contact_ids: [100],
+                  sales_id: 1,
+                  amount: 50000,
+                  category: "webb-hemsida",
+                  companies: {
+                    id: 10,
+                    name: "Acme AB",
+                    sector: "Bygg",
+                    description: "Byggföretag",
+                    industry: "Construction",
+                  },
+                },
+                error: null,
+              });
+            }
+            if (table === "contacts") {
+              return Promise.resolve({
+                data: {
+                  id: 100,
+                  first_name: "Anna",
+                  last_name: "Andersson",
+                  email_jsonb: [{ email: "anna@acme.se" }],
+                },
+                error: null,
+              });
+            }
+            if (table === "meeting_transcriptions") {
+              return Promise.resolve({ data: null, error: null });
+            }
+            if (table === "configuration") {
+              return Promise.resolve({
+                data: { config: { currency: "SEK", sellerCompany: {} } },
+                error: null,
+              });
+            }
+            if (table === "quotes") {
+              return Promise.resolve({
+                data: {
+                  id: 42,
+                  approval_token: "abc-123",
+                  quote_number: "Q-42",
+                },
+                error: null,
+              });
+            }
+            return Promise.resolve({ data: null, error: null });
+          },
+          insert: () => ({
+            select: () => ({
+              single: () => {
+                if (table === "quotes") {
+                  return Promise.resolve({
+                    data: { id: 42 },
+                    error: null,
+                  });
+                }
+                return Promise.resolve({ data: null, error: null });
+              },
             }),
-        });
-      }
-      // PDF edge function response
-      if (typeof url === "string" && url.includes("generate_quote_pdf")) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              pdf_url: "https://storage.example.com/q42.html",
-            }),
-        });
-      }
-      // Discord (webhook fallback or bot) — ignore
-      return Promise.resolve({ ok: true, text: () => Promise.resolve("") });
-    });
+          }),
+          update: () => ({
+            eq: () => Promise.resolve({ error: null }),
+          }),
+        };
+        return chain;
+      });
 
-    const res = await handler(makePostRequest({ deal_id: 1 }));
-    const json = await res.json();
-    expect(res.status).toBe(200);
-    expect(json.success).toBe(true);
-    expect(json.quote_id).toBe(42);
-  });
+      // Claude API response
+      mockFetch.mockImplementation((url: string) => {
+        if (typeof url === "string" && url.includes("anthropic")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                content: [{ text: JSON.stringify(aiSections) }],
+              }),
+          });
+        }
+        // PDF edge function response
+        if (typeof url === "string" && url.includes("generate_quote_pdf")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                pdf_url: "https://storage.example.com/q42.html",
+              }),
+          });
+        }
+        // Discord (webhook fallback or bot) — ignore
+        return Promise.resolve({ ok: true, text: () => Promise.resolve("") });
+      });
+
+      const res = await handler(makePostRequest({ deal_id: 1 }));
+      const json = await res.json();
+      expect(res.status).toBe(200);
+      expect(json.success).toBe(true);
+      expect(json.quote_id).toBe(42);
+
+      // The internal PDF call uses the preferred server key, also as apikey
+      // (new sb_secret keys are not JWTs).
+      const pdfCall = mockFetch.mock.calls.find(
+        ([url]) =>
+          typeof url === "string" && url.includes("generate_quote_pdf"),
+      );
+      expect(pdfCall?.[1]?.headers).toMatchObject({
+        Authorization: `Bearer ${expectedPdfKey}`,
+        apikey: expectedPdfKey,
+      });
+    },
+  );
 
   it("returns 500 when ANTHROPIC_API_KEY is not configured", async () => {
     mockEnvGet.mockImplementation((key: string) => {
