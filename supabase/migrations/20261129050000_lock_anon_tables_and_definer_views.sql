@@ -25,15 +25,34 @@
 --   inloggade, så vyn ger samma resultat med security_invoker.
 
 -- ---------------------------------------------------------------------------
--- todos: bara inloggade.
+-- todos: bara inloggade. Vyer som körde med ägarens rättigheter: kör med
+-- anroparens.
+--
+-- todos, dagens_todos och öppna_todos skapades för hand i produktion och
+-- finns inte i någon migration. Villkoren gör att filen även går att köra
+-- mot en ny databas (lokalt, branch, CI) där de saknas.
 -- ---------------------------------------------------------------------------
-ALTER POLICY "Enable all access for todos" ON public.todos TO authenticated;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename = 'todos'
+      AND policyname = 'Enable all access for todos'
+  ) THEN
+    ALTER POLICY "Enable all access for todos" ON public.todos TO authenticated;
+  END IF;
 
--- ---------------------------------------------------------------------------
--- Vyer som körde med ägarens rättigheter: kör med anroparens.
--- ---------------------------------------------------------------------------
-ALTER VIEW public.dagens_todos SET (security_invoker = on);
-ALTER VIEW public."öppna_todos" SET (security_invoker = on);
+  IF to_regclass('public.dagens_todos') IS NOT NULL THEN
+    ALTER VIEW public.dagens_todos SET (security_invoker = on);
+  END IF;
+
+  IF to_regclass('public."öppna_todos"') IS NOT NULL THEN
+    ALTER VIEW public."öppna_todos" SET (security_invoker = on);
+  END IF;
+END
+$$;
+
 ALTER VIEW public.outreach_funnel SET (security_invoker = on);
 
 -- ---------------------------------------------------------------------------

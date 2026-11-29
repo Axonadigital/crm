@@ -4,6 +4,14 @@ import { createErrorResponse } from "./utils.ts";
 
 export type CallerAuth = { kind: "server" } | { kind: "user"; userId: string };
 
+/** Auth-tjänsten svarade inte (nätverk/5xx): fel hos oss, inte hos anroparen. */
+function isRetryableAuthError(error: { name?: string; status?: number }) {
+  return (
+    error.name === "AuthRetryableFetchError" ||
+    (typeof error.status === "number" && error.status >= 500)
+  );
+}
+
 /**
  * Släpper bara igenom två sorters anropare:
  * - servern själv: databasens pg_net-triggers och andra edge functions, som
@@ -27,8 +35,18 @@ export async function authorizeServerOrTeamUser(
     return { kind: "server" };
   }
 
-  const { data: userData, error: userError } =
-    await supabaseAdmin.auth.getUser(token);
+  let userResult: Awaited<ReturnType<typeof supabaseAdmin.auth.getUser>>;
+  try {
+    userResult = await supabaseAdmin.auth.getUser(token);
+  } catch (error) {
+    console.error("authorizeServerOrTeamUser: getUser threw", error);
+    return createErrorResponse(503, "Authorization service unavailable");
+  }
+  const { data: userData, error: userError } = userResult;
+  if (userError && isRetryableAuthError(userError)) {
+    console.error("authorizeServerOrTeamUser: auth unavailable", userError);
+    return createErrorResponse(503, "Authorization service unavailable");
+  }
   if (userError || !userData?.user) {
     return createErrorResponse(401, "Unauthorized");
   }
