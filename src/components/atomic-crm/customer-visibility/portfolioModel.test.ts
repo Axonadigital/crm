@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type {
   CustomerVisibilityDashboardResponse,
+  MonthlyReport,
   WebsiteSnapshot,
 } from "../types";
 import {
@@ -81,7 +82,43 @@ function response(
   };
 }
 
+function monthlyReport(overrides: Partial<MonthlyReport> = {}): MonthlyReport {
+  return {
+    id: 9,
+    company_id: 1,
+    period: "2026-05-01",
+    status: "draft",
+    selected_upsells: [],
+    approval_token: "t",
+    created_at: "2026-06-05T06:00:00Z",
+    data_period_start: "2026-05-01",
+    data_period_end: "2026-05-31",
+    ...overrides,
+  };
+}
+
 describe("customer portfolio model", () => {
+  // Julibuggen (B05): RPC:n matchade rapporter på `period` (= startmånaden),
+  // så en maj–juli-rapport (juli-siffror) visades som majrapport i Kundradar.
+  it("ignores a report that does not cover exactly the selected period", () => {
+    const data = response(snapshot(), null);
+    data.rows[0].report = monthlyReport({
+      data_period_end: "2026-07-31",
+      created_at: "2026-08-04T06:00:00Z",
+    });
+    const model = buildCustomerPortfolioViewModel(data);
+    expect(model.rows[0].report).toBeNull();
+    expect(model.rows[0].reportStatus).toBe("missing");
+  });
+
+  it("keeps a report that covers the selected month", () => {
+    const data = response(snapshot(), null);
+    data.rows[0].report = monthlyReport({ id: 10, status: "sent" });
+    const model = buildCustomerPortfolioViewModel(data);
+    expect(model.rows[0].report?.id).toBe(10);
+    expect(model.rows[0].reportStatus).toBe("sent");
+  });
+
   it("classifies strong measured growth as very good", () => {
     const model = buildCustomerPortfolioViewModel(
       response(
