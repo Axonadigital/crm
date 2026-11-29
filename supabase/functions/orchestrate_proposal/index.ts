@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import {
   buildCallLogsContext,
   buildEmailContext,
@@ -141,40 +142,13 @@ Deno.serve(async (req: Request) =>
       return createErrorResponse(405, "Method Not Allowed");
     }
 
-    // Authenticate: accept service_role JWT OR user JWT
-    const authHeader = req.headers.get("authorization") || "";
-    const token = authHeader.replace("Bearer ", "");
+    // Authenticate: the DB trigger (server key) or a logged-in team member.
+    // The token's role claim is never trusted on its own: it is not verified.
+    const caller = await authorizeServerOrTeamUser(req);
+    if (caller instanceof Response) return caller;
 
-    if (!token) {
-      return createErrorResponse(401, "Missing authorization token");
-    }
-
-    // Check if this is a service_role JWT by decoding the payload
-    let isServiceRole = false;
-    try {
-      const payloadB64 = token.split(".")[1];
-      if (payloadB64) {
-        const payload = JSON.parse(atob(payloadB64));
-        isServiceRole = payload.role === "service_role";
-      }
-    } catch {
-      // Not a valid JWT format — will try user auth below
-    }
-
-    if (!isServiceRole) {
-      // Verify as user JWT
-      try {
-        const { data: userData } = await supabaseAdmin.auth.getUser(token);
-        if (!userData?.user) {
-          return createErrorResponse(401, "Unauthorized");
-        }
-      } catch {
-        return createErrorResponse(401, "Unauthorized");
-      }
-    }
-
-    // Keep service role key available for internal edge function calls
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || token;
+    // Server key for internal edge function calls
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
     let payload: DealPayload;
     try {
@@ -547,17 +521,14 @@ Deno.serve(async (req: Request) =>
           metadata: { trigger: "orchestrated", deal_id },
         },
         () =>
-          fetch(
-            `${supabaseUrl}/functions/v1/generate_quote_pdf`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${serviceRoleKey}`,
-              },
-              body: JSON.stringify({ quote_id: quote.id }),
+          fetch(`${supabaseUrl}/functions/v1/generate_quote_pdf`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${serviceRoleKey}`,
             },
-          ),
+            body: JSON.stringify({ quote_id: quote.id }),
+          }),
       );
 
       let pdfUrl = "";

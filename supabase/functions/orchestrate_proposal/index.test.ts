@@ -8,6 +8,7 @@ const mockRpc = vi.hoisted(() => vi.fn());
 const mockServe = vi.hoisted(() => vi.fn());
 const mockEnvGet = vi.hoisted(() => vi.fn());
 const mockFetch = vi.hoisted(() => vi.fn());
+const mockGetUser = vi.hoisted(() => vi.fn());
 
 vi.stubGlobal("Deno", {
   serve: mockServe,
@@ -25,12 +26,7 @@ vi.mock("../_shared/supabaseAdmin.ts", () => ({
   supabaseAdmin: {
     from: (...args: unknown[]) => mockFrom(...args),
     rpc: (...args: unknown[]) => mockRpc(...args),
-    auth: {
-      getUser: vi.fn().mockResolvedValue({
-        data: { user: { id: "user-1" } },
-        error: null,
-      }),
-    },
+    auth: { getUser: (...args: unknown[]) => mockGetUser(...args) },
   },
 }));
 
@@ -55,6 +51,11 @@ function setupMockFrom(tables: Record<string, TableConfig>) {
       order: () => chain,
       limit: () => chain,
       single: () =>
+        Promise.resolve({
+          data: cfg.selectData ?? null,
+          error: cfg.selectError ?? null,
+        }),
+      maybeSingle: () =>
         Promise.resolve({
           data: cfg.selectData ?? null,
           error: cfg.selectError ?? null,
@@ -97,6 +98,10 @@ beforeEach(async () => {
     return envs[key] || "";
   });
   mockRpc.mockResolvedValue({ data: "" });
+  mockGetUser.mockResolvedValue({
+    data: { user: { id: "user-1" } },
+    error: null,
+  });
 
   // Reset fetch to a no-op success by default
   mockFetch.mockResolvedValue({
@@ -111,12 +116,7 @@ beforeEach(async () => {
     supabaseAdmin: {
       from: (...args: unknown[]) => mockFrom(...args),
       rpc: (...args: unknown[]) => mockRpc(...args),
-      auth: {
-        getUser: vi.fn().mockResolvedValue({
-          data: { user: { id: "user-1" } },
-          error: null,
-        }),
-      },
+      auth: { getUser: (...args: unknown[]) => mockGetUser(...args) },
     },
   }));
 
@@ -124,8 +124,10 @@ beforeEach(async () => {
   handler = mockServe.mock.calls[0]?.[0];
 });
 
-// Service role JWT (base64-encoded {"role":"service_role"})
-const serviceRoleToken = `header.${btoa(JSON.stringify({ role: "service_role" }))}.sig`;
+// The DB trigger sends the real server key (SUPABASE_SERVICE_ROLE_KEY above).
+const serviceRoleToken = "service-role-key";
+// A token that only claims to be service_role: unsigned, must never be trusted.
+const forgedServiceRoleToken = `header.${btoa(JSON.stringify({ role: "service_role" }))}.sig`;
 
 function makePostRequest(body: unknown, token = serviceRoleToken) {
   return new Request("http://localhost/orchestrate_proposal", {
@@ -152,6 +154,31 @@ describe("orchestrate_proposal", () => {
     });
     const res = await handler(req);
     expect(res.status).toBe(401);
+  });
+
+  it("rejects a forged token that only claims role=service_role", async () => {
+    mockGetUser.mockResolvedValueOnce({
+      data: { user: null },
+      error: { message: "invalid JWT" },
+    });
+    const res = await handler(
+      makePostRequest({ deal_id: 1 }, forgedServiceRoleToken),
+    );
+    expect(res.status).toBe(401);
+    expect(mockFrom).not.toHaveBeenCalledWith("deals");
+  });
+
+  it("rejects a logged-in user who is not an active team member", async () => {
+    setupMockFrom({ sales: { selectData: null } });
+    const res = await handler(makePostRequest({ deal_id: 1 }, "user-jwt"));
+    expect(res.status).toBe(403);
+    expect(mockFrom).not.toHaveBeenCalledWith("deals");
+  });
+
+  it("lets an active team member through to input validation", async () => {
+    setupMockFrom({ sales: { selectData: { id: 7 } } });
+    const res = await handler(makePostRequest({}, "user-jwt"));
+    expect(res.status).toBe(400);
   });
 
   it("returns 400 when deal_id is missing", async () => {
@@ -420,7 +447,7 @@ describe("orchestrate_proposal", () => {
       if (key === "ANTHROPIC_API_KEY") return "";
       if (key === "ALLOWED_ORIGIN") return "*";
       if (key === "SUPABASE_URL") return "http://localhost:54321";
-      if (key === "SUPABASE_SERVICE_ROLE_KEY") return "srk";
+      if (key === "SUPABASE_SERVICE_ROLE_KEY") return "service-role-key";
       return "";
     });
 

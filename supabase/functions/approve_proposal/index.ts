@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import { getDocuSealBaseUrl } from "../_shared/serviceEndpoints.ts";
 import {
   createSigningSubmission,
@@ -15,8 +16,12 @@ import {
 /**
  * Approve Proposal
  *
- * Called when someone clicks the "Approve & Send" link from Discord.
- * Uses the approval_token (UUID) for authentication — no user JWT needed.
+ * Originally called from an "Approve & Send" link in Discord, authenticated
+ * by approval_token alone. That token is also the public view token in the
+ * customer's quote link, so anyone holding the link could send the quote for
+ * signing. Nothing builds approve links any more (Discord now says "Granska
+ * och skicka i CRM"), so the caller must also be the server or a logged-in
+ * team member.
  */
 
 async function notifyDiscord(embed: {
@@ -46,6 +51,9 @@ async function notifyDiscord(embed: {
 
 Deno.serve(async (req: Request) =>
   OptionsMiddleware(req, async (req) => {
+    const caller = await authorizeServerOrTeamUser(req);
+    if (caller instanceof Response) return caller;
+
     const url = new URL(req.url);
     const token = url.searchParams.get("token");
     if (!token) {
