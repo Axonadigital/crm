@@ -48,7 +48,7 @@ Deploy via `/safe-deploy`.
 
 ### 1.3 Vault (klart 2026-11-29)
 Triggern `trigger_proposal_generation` skickar sedan migration
-`20261129210000_proposal_trigger_cron_secret` Vault `cron_secret` i
+`20261129201340_proposal_trigger_cron_secret` Vault `cron_secret` i
 `x-cron-secret` i stället för `service_role_key`. Vault `service_role_key`
 (den läckta nyckeln) används därför inte av något. Radera den i Vault när
 legacy-nycklarna stängs av.
