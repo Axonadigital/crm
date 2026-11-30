@@ -76,30 +76,10 @@ SELECT is_empty(
       AND NOT EXISTS (
         SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e'
       )
-      AND p.proname || '(' || oidvectortypes(p.proargtypes) || ')' <> ALL (ARRAY[
-        -- Baslista 2026-11-30: SECURITY INVOKER-funktioner som anon kan köra.
-        -- De går förbi inget (RLS och tabellrättigheter gäller), men ska på
-        -- sikt få REVOKE ... FROM PUBLIC, anon.
-        'get_avatar_for_email(text)',
-        'get_customer_visibility_dashboard(date)',
-        'get_domain_favicon(text)',
-        'get_email_send_stats(timestamp with time zone, timestamp with time zone)',
-        'get_monthly_analysis_status_summary()',
-        'get_note_attachments_function_url()',
-        'get_scanner_lead_stats(timestamp with time zone, timestamp with time zone)',
-        'lead_offer(jsonb)',
-        'merge_contacts(bigint, bigint)',
-        'outreach_clean_email(text)',
-        'outreach_company_form(text, text)',
-        'outreach_consent_call_note(text, text)',
-        'outreach_domain(text)',
-        'outreach_feed_call_queue(integer, boolean)',
-        'outreach_feed_call_queue_consent(integer, boolean)',
-        'outreach_is_directory_domain(text)',
-        'outreach_is_free_mailbox(text)',
-        'outreach_is_sole_trader(text)',
-        'outreach_org_number(text)'
-      ]::text[])
+      -- Ingen baslista längre: de 19 SECURITY INVOKER-funktionerna som stod
+      -- här stängdes i 20261130130000_revoke_anon_execute_invoker_functions.sql
+      -- (låst av 004). Ingen funktion i public/private/portal får vara körbar
+      -- för anon.
   $$,
   'T-25: ny funktion har uttrycklig REVOKE EXECUTE (anon kan inte köra den)'
 );

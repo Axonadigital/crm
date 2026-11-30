@@ -27,6 +27,7 @@ och push till `main`.
 | `database/001_security_rpc_execute.test.sql` | anon kan inte köra någon `SECURITY DEFINER`-funktion (T-12), och exakt de 36 funktionerna från `20261129015915_revoke_public_rpc_execute.sql`            |
 | `database/002_security_rls_and_grants.test.sql` | RLS på alla tabeller, inga anon-rättigheter utom `init_state`, vyer med `security_invoker`, `integration_tokens` utan policyer, `call_logs` bara för inloggade |
 | `database/003_guard_new_objects.test.sql`    | Spärrar för nya objekt: T-24 (ingen `USING (true)`) och T-25 (uttrycklig `REVOKE`/`GRANT` på nya tabeller och funktioner)                               |
+| `database/004_security_invoker_execute.test.sql` | De 19 `SECURITY INVOKER`-funktionerna från `20261130130000_revoke_anon_execute_invoker_functions.sql`: anon nej, authenticated och service_role ja |
 | `database/900_example_new_table_and_function.test.sql` | Mönsterexempel att kopiera för varje ny tabell och funktion                                                                                     |
 
 ## Lägga till tester för en ny tabell eller funktion
@@ -61,6 +62,10 @@ funktioner.
 `003_guard_new_objects.test.sql` innehåller listor över tabeller och
 funktioner som fanns 2026-11-30 och inte följer reglerna (känd skuld). Allt
 som inte står i listorna måste följa reglerna.
+
+Funktionslistan är tom sedan 2026-11-30: ingen funktion i
+`public`/`private`/`portal` får vara körbar för anon. Kvar finns listorna för
+tabeller.
 
 - Lägg aldrig till ett nytt namn i en baslista för att få grönt. Rätta
   migrationen i stället.
