@@ -1,6 +1,7 @@
 // Based on https://github.com/supabase/supabase/blob/master/examples/edge-functions/supabase/functions/_shared/jwt/default.ts
 import * as jose from "jsr:@panva/jose@6";
 import { type User } from "jsr:@supabase/supabase-js@2";
+import { supabaseAdmin } from "./supabaseAdmin.ts";
 import { createErrorResponse } from "./utils.ts";
 
 const SUPABASE_JWT_ISSUER =
@@ -44,8 +45,54 @@ async function getAuthenticatedUser(req: Request) {
   } as User;
 }
 
+type AuthResult = { user: User } | { response: Response };
+
 /**
- * Validates the Authorization header to ensure that a user is authenticated.
+ * Samma kontroll som authorizeServerOrTeamUser (B59/F6): en giltig JWT räcker
+ * inte, användaren måste också ha en aktiv (disabled = false) rad i `sales`.
+ * Avstängd eller saknad rad ger 403, så att ett konto som stängts av eller
+ * registrerats utanför teamet inte når personalfunktionerna.
+ */
+async function authorizeActiveTeamUser(req: Request): Promise<AuthResult> {
+  let user: User;
+  try {
+    user = await getAuthenticatedUser(req);
+  } catch (e) {
+    return {
+      response: createErrorResponse(401, e?.toString() || "Unauthorized"),
+    };
+  }
+
+  const { data: member, error } = await supabaseAdmin
+    .from("sales")
+    .select("id")
+    .eq("user_id", user.id)
+    .eq("disabled", false)
+    .maybeSingle();
+  if (error) {
+    console.error("authentication: sales lookup failed", error);
+    return { response: createErrorResponse(500, "Authorization check failed") };
+  }
+  if (!member) return { response: createErrorResponse(403, "Forbidden") };
+
+  return { user };
+}
+
+// AuthMiddleware och UserMiddleware nästlas med samma Request-objekt; cachen
+// gör att JWT-verifiering och sales-uppslag bara sker en gång per request.
+const authResults = new WeakMap<Request, Promise<AuthResult>>();
+
+function authorizeOnce(req: Request): Promise<AuthResult> {
+  const cached = authResults.get(req);
+  if (cached) return cached;
+  const result = authorizeActiveTeamUser(req);
+  authResults.set(req, result);
+  return result;
+}
+
+/**
+ * Validates the Authorization header to ensure that the caller is an
+ * authenticated user with an active `sales` row.
  */
 export const AuthMiddleware = async (
   req: Request,
@@ -53,17 +100,14 @@ export const AuthMiddleware = async (
 ) => {
   if (req.method === "OPTIONS") return await next(req);
 
-  try {
-    await getAuthenticatedUser(req);
-    return await next(req);
-  } catch (e) {
-    return createErrorResponse(401, e?.toString() || "Unauthorized");
-  }
+  const result = await authorizeOnce(req);
+  if ("response" in result) return result.response;
+  return await next(req);
 };
 
 /**
- * Get the authenticated user using the authorization header.
- * User will be undefined for OPTIONS requests.
+ * Get the authenticated user (with an active `sales` row) using the
+ * authorization header. User will be undefined for OPTIONS requests.
  */
 export const UserMiddleware = async (
   req: Request,
@@ -71,10 +115,7 @@ export const UserMiddleware = async (
 ) => {
   if (req.method === "OPTIONS") return await next(req);
 
-  try {
-    const user = await getAuthenticatedUser(req);
-    return next(req, user);
-  } catch (err) {
-    return createErrorResponse(401, err?.toString() || "Unauthorized");
-  }
+  const result = await authorizeOnce(req);
+  if ("response" in result) return result.response;
+  return next(req, result.user);
 };
