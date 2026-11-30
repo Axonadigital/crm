@@ -58,6 +58,7 @@ import {
 } from "./visibility/technicalSeoQuality";
 import { buildNextDealRecommendation } from "./visibility/nextDeal";
 import type { VisibilityDataProvider } from "./visibility/types";
+import { reportPeriodLabel } from "../misc/reportPeriod";
 
 function formatKiB(bytes?: number | null): string | null {
   if (bytes == null || bytes <= 0) return null;
@@ -461,11 +462,11 @@ export function WebsiteStatsSection({ company }: { company: Company }) {
     .sort((a, b) => (b.fetched_at ?? "").localeCompare(a.fetched_at ?? ""))[0];
   const usesLiveOverlay = Boolean(
     periodSnapshot &&
-      liveSnapshot &&
-      liveSnapshot.id !== periodSnapshot.id &&
-      periodSnapshot.business_profile == null &&
-      periodSnapshot.pagespeed == null &&
-      periodSnapshot.seo_checks == null,
+    liveSnapshot &&
+    liveSnapshot.id !== periodSnapshot.id &&
+    periodSnapshot.business_profile == null &&
+    periodSnapshot.pagespeed == null &&
+    periodSnapshot.seo_checks == null,
   );
   const selected =
     usesLiveOverlay && periodSnapshot && liveSnapshot
@@ -2038,15 +2039,7 @@ export function WebsiteStatsSection({ company }: { company: Company }) {
                       onClick={() => openExistingReport(Number(report.id))}
                       className="text-left"
                     >
-                      <p className="font-medium">
-                        {new Date(
-                          `${report.period}T00:00:00Z`,
-                        ).toLocaleDateString("sv-SE", {
-                          month: "long",
-                          year: "numeric",
-                          timeZone: "UTC",
-                        })}
-                      </p>
+                      <p className="font-medium">{reportPeriodLabel(report)}</p>
                       <p className="text-xs text-muted-foreground">
                         Skapad{" "}
                         {new Date(report.created_at).toLocaleDateString(
