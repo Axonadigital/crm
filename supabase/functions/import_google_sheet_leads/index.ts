@@ -1,7 +1,8 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as jose from "jsr:@panva/jose@6";
 import { OptionsMiddleware } from "../_shared/cors.ts";
-import { AuthMiddleware, UserMiddleware } from "../_shared/authentication.ts";
+import { collectServerKeys, isServerKey } from "../_shared/serverKeys.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import {
   errorResponseFromUnknown,
   getEnumField,
@@ -595,9 +596,21 @@ function isCronAuthorized(req: Request): boolean {
   const cronSecret = Deno.env.get("CRON_SECRET");
   const providedSecret =
     req.headers.get("x-cron-secret") ||
-    new URL(req.url).searchParams.get("secret");
+    new URL(req.url).searchParams.get("secret") ||
+    "";
 
-  return !!cronSecret && providedSecret === cronSecret;
+  // Konstanttidsjämförelse så att svarstiden inte avslöjar hemligheten.
+  return !!cronSecret && isServerKey(providedSecret, [cronSecret]);
+}
+
+/** Anroparen är servern: cron-hemligheten eller en av serverns nycklar. */
+function isServerCaller(req: Request): boolean {
+  if (isCronAuthorized(req)) return true;
+  const token = (req.headers.get("authorization") ?? "").replace(
+    /^Bearer\s+/i,
+    "",
+  );
+  return isServerKey(token, collectServerKeys(Deno.env));
 }
 
 function normalizeHeader(header: string) {
@@ -1317,7 +1330,9 @@ async function enrichImportedCompanies(companyIds: number[], req: Request) {
     }
 
     const headers = new Headers({ "Content-Type": "application/json" });
-    if (isCronAuthorized(req)) {
+    // enrich_company godtar inte sb_secret som JWT, så serveranrop (cron eller
+    // servernyckel) vidarebefordras med cron-hemligheten i stället.
+    if (isServerCaller(req)) {
       const cronSecret = Deno.env.get("CRON_SECRET");
       if (cronSecret) headers.set("x-cron-secret", cronSecret);
     } else {
@@ -1885,8 +1900,12 @@ Deno.serve(async (req: Request) =>
         return await handleRequest(req, "scheduled");
       }
 
-      return await AuthMiddleware(req, async (req) =>
-        UserMiddleware(req, async (req) => handleRequest(req, "manual")),
+      // verify_jwt = false (B01): servernyckel eller aktiv teammedlem.
+      const caller = await authorizeServerOrTeamUser(req);
+      if (caller instanceof Response) return caller;
+      return await handleRequest(
+        req,
+        caller.kind === "server" ? "scheduled" : "manual",
       );
     } catch (error) {
       console.error("import_google_sheet_leads error:", error);

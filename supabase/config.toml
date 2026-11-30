@@ -165,6 +165,17 @@ verify_jwt = false
 verify_jwt = false
 [functions.generate_quote_text]
 verify_jwt = false
+# B01: these four had verify_jwt = true in production, so the gateway rejected
+# the new sb_secret keys (not JWTs). Each one authenticates itself with
+# authorizeServerOrTeamUser (server key / cron secret / active team member).
+[functions.google_maps_scraper]
+verify_jwt = false
+[functions.import_google_sheet_leads]
+verify_jwt = false
+[functions.send_email]
+verify_jwt = false
+[functions.retry_quote_step]
+verify_jwt = false
 [functions.merge_contacts]
 verify_jwt = false
 [functions.delete_note_attachments]

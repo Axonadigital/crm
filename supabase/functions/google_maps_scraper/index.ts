@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
-import { AuthMiddleware, UserMiddleware } from "../_shared/authentication.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 
 interface ScrapeRequest {
   query: string; // Sökfråga, t.ex. "restauranger i Stockholm"
@@ -131,7 +131,7 @@ async function scrapeGoogleMaps(
   return places;
 }
 
-async function handleScrapeRequest(req: Request, _currentUserSale: any) {
+async function handleScrapeRequest(req: Request) {
   let body: Record<string, unknown>;
   try {
     body = await req.json();
@@ -186,16 +186,18 @@ async function handleScrapeRequest(req: Request, _currentUserSale: any) {
   }
 }
 
+// verify_jwt = false (B01): gatewayen släpper inte igenom sb_secret-nycklar,
+// så funktionen kontrollerar själv att anroparen är servern eller en aktiv
+// teammedlem.
 Deno.serve(async (req: Request) =>
-  OptionsMiddleware(req, async (req) =>
-    AuthMiddleware(req, async (req) =>
-      UserMiddleware(req, async (req, user) => {
-        if (req.method !== "POST") {
-          return createErrorResponse(405, "Metod ej tillåten");
-        }
+  OptionsMiddleware(req, async (req) => {
+    if (req.method !== "POST") {
+      return createErrorResponse(405, "Metod ej tillåten");
+    }
 
-        return handleScrapeRequest(req, user);
-      }),
-    ),
-  ),
+    const caller = await authorizeServerOrTeamUser(req);
+    if (caller instanceof Response) return caller;
+
+    return handleScrapeRequest(req);
+  }),
 );
