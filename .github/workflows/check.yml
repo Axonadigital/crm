@@ -95,3 +95,43 @@ jobs:
 
             - name: 🔨 Build
               run: npm run build
+
+    # Databastester (pgTAP) mot en lokal Supabase i runnern. Låser fast
+    # säkerhetsfixarna 2026-11-29 och spärrarna T-24/T-25 för nya tabeller och
+    # funktioner. Ingen hemlighet behövs och inget anrop görs mot produktion.
+    # Se supabase/tests/README.md.
+    test-db:
+        name: 🧪 Database tests (pgTAP)
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        if: ${{ !github.event.pull_request.draft || github.event_name == 'push' }}
+        steps:
+            - name: 📥 Checkout repo
+              uses: actions/checkout@v4
+
+            - name: ⚙️ Setup Supabase CLI
+              uses: supabase/setup-cli@v1
+              with:
+                  version: 2.95.4
+
+            # Två migrationer med samma versionsnummer stoppar `supabase start`
+            # på schema_migrations_pkey. Fånga det tidigt med ett tydligt fel.
+            - name: 🔢 Check for duplicate migration versions
+              run: |
+                  set -euo pipefail
+                  cd supabase/migrations
+                  dups=$(ls *.sql | cut -d_ -f1 | sort | uniq -d)
+                  if [ -n "$dups" ]; then
+                      echo "::error::Duplicate migration versions: $dups"
+                      exit 1
+                  fi
+
+            - name: 🐘 Start local Supabase
+              run: supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor,realtime,storage-api,postgres-meta
+
+            - name: 🧪 Run pgTAP tests
+              run: supabase test db
+
+            - name: 🛑 Stop local Supabase
+              if: always()
+              run: supabase stop --no-backup
