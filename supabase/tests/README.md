@@ -66,19 +66,19 @@ som inte står i listorna måste följa reglerna.
   migrationen i stället.
 - När en gammal tabell eller funktion rättas: ta bort den ur listan.
 
-## Känd brist: dubbla migrationsversioner
+## Dubbla migrationsversioner
 
-`20260817120000_deal_fortnox_recurring.sql` och
-`20260817120000_feedback_images_and_edit.sql` har samma versionsnummer.
-`supabase start` stoppar då med
+`20260817120000_deal_fortnox_recurring.sql` och `feedback_images_and_edit`
+hade tidigare samma versionsnummer, och då stoppade `supabase start` med
 `duplicate key value violates unique constraint "schema_migrations_pkey"`.
-Migrationshistoriken i repot matchar inte produktionen, så filerna döps inte
-om här. CI döper om den andra filen till `20260817120001_…` i sin egen
-utcheckning. Lokalt kan du göra samma sak tillfälligt (utan att committa)
-eller köra mot en kopia av `supabase/`.
+Den senare heter nu `20260817120001_feedback_images_and_edit.sql` (innehållet
+är oförändrat). I produktionen är den registrerad som `20260817101448` och
+`deal_fortnox_recurring` finns inte i produktionens historik, så bytet
+påverkar inte produktionen. Historiken matchar ändå inte produktionen, så
+migrationer läggs på där med MCP `apply_migration`, aldrig med CLI-push.
 
-Om din lokala stack startades före 2026-08-17 och aldrig återställts märker du
-inget av detta, men `supabase db reset` kommer att stoppa på felet.
+CI-jobbet `test-db` fallerar med ett tydligt fel om två filer får samma
+version igen.
 
 ## Skrivtips
 

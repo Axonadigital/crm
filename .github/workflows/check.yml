@@ -114,20 +114,12 @@ jobs:
               with:
                   version: 2.95.4
 
-            # Två migrationsfiler delar versionsnummer 20260817120000, vilket
-            # gör att `supabase start` stoppar på schema_migrations_pkey. Filerna
-            # i repot ändras inte (historiken matchar inte prod, se
-            # supabase/tests/README.md). I CI döps den andra filen om i
-            # utcheckningen så att den körs direkt efter. Steget fallerar om
-            # någon ANNAN dubblett dyker upp, så att den inte göms.
-            - name: 🩹 Work around duplicate migration version (CI only)
+            # Två migrationer med samma versionsnummer stoppar `supabase start`
+            # på schema_migrations_pkey. Fånga det tidigt med ett tydligt fel.
+            - name: 🔢 Check for duplicate migration versions
               run: |
                   set -euo pipefail
                   cd supabase/migrations
-                  known=20260817120000_feedback_images_and_edit.sql
-                  if [ -f "$known" ]; then
-                      mv "$known" 20260817120001_feedback_images_and_edit.sql
-                  fi
                   dups=$(ls *.sql | cut -d_ -f1 | sort | uniq -d)
                   if [ -n "$dups" ]; then
                       echo "::error::Duplicate migration versions: $dups"
