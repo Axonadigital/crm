@@ -123,7 +123,11 @@ SELECT is_empty(
         'mc_settings', 'mc_usage', 'outreach_inbound',
         'outreach_suppressions', 'quote_pipeline_steps', 'sales',
         'sequence_run_log', 'site_event_keys', 'site_events',
-        'subscriptions', 'tags', 'tasks'
+        'subscriptions', 'tags', 'tasks',
+        -- Avsiktligt undantag (B04): app_flags har bara en SELECT-policy för
+        -- authenticated, inga skrivpolicyer, och innehåller driftflaggor, inte
+        -- kunddata. Skriv sker bara med service_role.
+        'app_flags'
       ]::name[])
   $$,
   'T-24: ny tabell har ingen policy med USING (true) / WITH CHECK (true)'
