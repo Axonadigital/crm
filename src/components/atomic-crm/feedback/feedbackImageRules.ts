@@ -7,7 +7,7 @@
 
 export const FEEDBACK_IMAGES_BUCKET = "feedback-images";
 export const MAX_FEEDBACK_IMAGES = 3;
-/** Speglar bucketens file_size_limit i 20260817120000_feedback_images_and_edit.sql. */
+/** Speglar bucketens file_size_limit i 20260817120001_feedback_images_and_edit.sql. */
 export const MAX_FEEDBACK_IMAGE_BYTES = 5 * 1024 * 1024;
 /**
  * Speglar bucketens allowed_mime_types EXAKT. Vi filtrerar på samma lista här,

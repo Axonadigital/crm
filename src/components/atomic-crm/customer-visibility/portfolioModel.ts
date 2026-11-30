@@ -15,6 +15,7 @@ import {
   buildTechnicalQualityChecks,
   technicalQualityStatus,
 } from "../companies/visibility/technicalSeoQuality";
+import { isReportForPeriod } from "../misc/reportPeriod";
 
 const MONTH_FORMATTER = new Intl.DateTimeFormat("sv-SE", {
   month: "long",
@@ -204,12 +205,12 @@ function reportStatus(
 function hasDiagnosticData(snapshot: WebsiteSnapshot | null): boolean {
   return Boolean(
     snapshot &&
-      (snapshot.pagespeed ||
-        snapshot.performance_score != null ||
-        snapshot.seo_checks ||
-        snapshot.business_profile ||
-        snapshot.field_data ||
-        snapshot.findings.length > 0),
+    (snapshot.pagespeed ||
+      snapshot.performance_score != null ||
+      snapshot.seo_checks ||
+      snapshot.business_profile ||
+      snapshot.field_data ||
+      snapshot.findings.length > 0),
   );
 }
 
@@ -512,6 +513,13 @@ export function buildCustomerPortfolioViewModel(
   response: CustomerVisibilityDashboardResponse,
 ): CustomerPortfolioViewModel {
   const rows = response.rows.map((row) => {
+    // B05: visa bara en rapport som gäller exakt den valda månaden, aldrig en
+    // flermånadsrapport som råkar börja den månaden.
+    const report =
+      row.report &&
+      isReportForPeriod(row.report, response.period.start, response.period.end)
+        ? row.report
+        : null;
     const currentSnapshot = combineSnapshots(
       row.current_snapshot,
       row.latest_analysis,
@@ -552,8 +560,8 @@ export function buildCustomerPortfolioViewModel(
       previousSnapshot: row.previous_snapshot,
       dataBasis,
       analysisFetchedAt: row.latest_analysis?.fetched_at ?? null,
-      report: row.report,
-      reportStatus: reportStatus(row.report),
+      report,
+      reportStatus: reportStatus(report),
       viewModel,
       brandShare: brandShare(currentSnapshot),
       history: row.history,

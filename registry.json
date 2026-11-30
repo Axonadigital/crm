@@ -602,6 +602,10 @@
           "type": "registry:component"
         },
         {
+          "path": "src/components/atomic-crm/misc/reportPeriod.ts",
+          "type": "registry:component"
+        },
+        {
           "path": "src/components/atomic-crm/misc/parseUniversalFile.ts",
           "type": "registry:component"
         },
