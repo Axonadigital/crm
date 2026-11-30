@@ -3,6 +3,7 @@ import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
+import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import { getDocuSealBaseUrl } from "../_shared/serviceEndpoints.ts";
 import {
   createSigningSubmission,
@@ -41,19 +42,11 @@ Deno.serve(async (req: Request) =>
       return createErrorResponse(405, "Method Not Allowed");
     }
 
-    // Require authenticated user JWT — sellers only.
-    const authHeader = req.headers.get("authorization") || "";
-    const token = authHeader.replace("Bearer ", "");
-    if (!token) return createErrorResponse(401, "Missing authorization token");
-
-    let userId: string | null = null;
-    try {
-      const { data: userData } = await supabaseAdmin.auth.getUser(token);
-      if (!userData?.user) return createErrorResponse(401, "Unauthorized");
-      userId = userData.user.id;
-    } catch {
-      return createErrorResponse(401, "Unauthorized");
-    }
+    // verify_jwt = false (B01): gatewayen släpper inte igenom sb_secret-nycklar.
+    // Bara servern och aktiva teammedlemmar (rad i sales, ej disabled) får köra.
+    const caller = await authorizeServerOrTeamUser(req);
+    if (caller instanceof Response) return caller;
+    const userId = caller.kind === "user" ? caller.userId : null;
 
     try {
       let body: unknown;
@@ -128,7 +121,7 @@ Deno.serve(async (req: Request) =>
       const retryMetadata = {
         retry: true,
         attempt_number: attemptNumber,
-        triggered_by: "crm_user",
+        triggered_by: caller.kind === "user" ? "crm_user" : "server",
         user_id: userId,
       };
 
