@@ -10,6 +10,8 @@
  * så att flytten till de nya nycklarna kan ske utan avbrott.
  */
 
+import { constantTimeEqual } from "./constantTime.ts";
+
 type EnvReader = { get(name: string): string | undefined };
 
 /** Läser `SUPABASE_SECRET_KEYS` (JSON-objekt namn → nyckel). Ogiltigt värde ger {}. */
@@ -68,24 +70,11 @@ export function collectServerKeys(env: EnvReader): string[] {
   ];
 }
 
-/** Jämförelse vars tid inte avslöjar hur många tecken som stämmer. */
-function timingSafeEqual(a: string, b: string): boolean {
-  const encoder = new TextEncoder();
-  const left = encoder.encode(a);
-  const right = encoder.encode(b);
-  const length = Math.max(left.length, right.length);
-  let diff = left.length ^ right.length;
-  for (let i = 0; i < length; i++) {
-    diff |= (left[i] ?? 0) ^ (right[i] ?? 0);
-  }
-  return diff === 0;
-}
-
 export function isServerKey(token: string, keys: readonly string[]): boolean {
   if (!token) return false;
   // Gå igenom alla nycklar även efter en träff, så att tiden inte avslöjar vilken.
   return keys.reduce(
-    (matched, key) => timingSafeEqual(token, key) || matched,
+    (matched, key) => constantTimeEqual(token, key) || matched,
     false,
   );
 }
