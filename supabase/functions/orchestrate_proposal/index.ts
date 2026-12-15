@@ -33,7 +33,9 @@ import {
  * 4. Generate PDF (calls generate_quote_pdf logic inline)
  * 5. Post to Discord with Approve / Needs Edits links
  *
- * Auth: Accepts service_role key (from DB trigger) or user JWT.
+ * Auth: Accepts a server key (sb_secret, or legacy service_role until
+ * LEGACY_SUPABASE_KEYS_DISABLED is set), the cron secret from the DB trigger,
+ * or a user JWT. See _shared/serverKeys.ts.
  */
 
 interface DealPayload {

@@ -3,6 +3,8 @@ import {
   collectServerKeys,
   getServiceKey,
   isServerKey,
+  legacyKeysDisabled,
+  resolveServiceKey,
   serverKeyHeaders,
 } from "./serverKeys.ts";
 
@@ -153,6 +155,105 @@ describe("getServiceKey", () => {
       SUPABASE_SECRET_KEYS: JSON.stringify({ default: "sb_secret_default" }),
     });
     expect(isServerKey(getServiceKey(env), collectServerKeys(env))).toBe(true);
+  });
+});
+
+describe("nya nyckelvariabler (SUPABASE_SECRET_KEY, SB_SECRET_KEY)", () => {
+  it("ordning: SECRET_KEYS.default > SUPABASE_SECRET_KEY > SB_SECRET_KEY > legacy", () => {
+    const map = JSON.stringify({ default: "sb_secret_map" });
+    expect(
+      resolveServiceKey(
+        envOf({
+          SUPABASE_SECRET_KEYS: map,
+          SUPABASE_SECRET_KEY: "sb_secret_single",
+          SB_SECRET_KEY: "sb_secret_custom",
+          SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+        }),
+      ),
+    ).toEqual({
+      key: "sb_secret_map",
+      source: 'SUPABASE_SECRET_KEYS["default"]',
+    });
+    expect(
+      resolveServiceKey(
+        envOf({
+          SUPABASE_SECRET_KEY: "sb_secret_single",
+          SB_SECRET_KEY: "sb_secret_custom",
+          SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+        }),
+      ),
+    ).toEqual({ key: "sb_secret_single", source: "SUPABASE_SECRET_KEY" });
+    expect(
+      getServiceKey(
+        envOf({
+          SB_SECRET_KEY: "sb_secret_custom",
+          SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+        }),
+      ),
+    ).toBe("sb_secret_custom");
+    expect(
+      resolveServiceKey(envOf({ SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt" }))
+        ?.source,
+    ).toBe("SUPABASE_SERVICE_ROLE_KEY (legacy)");
+    expect(resolveServiceKey(envOf({}))).toBeNull();
+  });
+
+  it("collectServerKeys tar med alla nya varianter utan dubbletter", () => {
+    const env = envOf({
+      SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+      SUPABASE_SECRET_KEYS: JSON.stringify({ default: "sb_secret_a" }),
+      SUPABASE_SECRET_KEY: "sb_secret_a",
+      SB_SECRET_KEY: "sb_secret_b",
+    });
+    expect(collectServerKeys(env)).toEqual([
+      "legacy-jwt",
+      "sb_secret_a",
+      "sb_secret_b",
+    ]);
+  });
+
+  it("nyckeln från SB_SECRET_KEY godkänns av mottagaren", () => {
+    const env = envOf({ SB_SECRET_KEY: "sb_secret_custom" });
+    expect(isServerKey(getServiceKey(env), collectServerKeys(env))).toBe(true);
+  });
+});
+
+describe("LEGACY_SUPABASE_KEYS_DISABLED", () => {
+  const base = {
+    SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+    SUPABASE_SECRET_KEYS: JSON.stringify({ default: "sb_secret_a" }),
+  };
+
+  it("tolkar bara uttryckliga ja-värden som avstängt", () => {
+    for (const value of ["true", "TRUE", "1", "yes", "ja", " true "]) {
+      expect(
+        legacyKeysDisabled(envOf({ LEGACY_SUPABASE_KEYS_DISABLED: value })),
+      ).toBe(true);
+    }
+    for (const value of ["", "false", "0", "nej", "kanske"]) {
+      expect(
+        legacyKeysDisabled(envOf({ LEGACY_SUPABASE_KEYS_DISABLED: value })),
+      ).toBe(false);
+    }
+    expect(legacyKeysDisabled(envOf({}))).toBe(false);
+  });
+
+  it("den läckta legacy-nyckeln godtas inte längre när flaggan är satt", () => {
+    const env = envOf({ ...base, LEGACY_SUPABASE_KEYS_DISABLED: "true" });
+    expect(collectServerKeys(env)).toEqual(["sb_secret_a"]);
+    expect(isServerKey("legacy-jwt", collectServerKeys(env))).toBe(false);
+    expect(isServerKey("sb_secret_a", collectServerKeys(env))).toBe(true);
+  });
+
+  it("getServiceKey faller inte tillbaka på legacy när flaggan är satt", () => {
+    expect(() =>
+      getServiceKey(
+        envOf({
+          SUPABASE_SERVICE_ROLE_KEY: "legacy-jwt",
+          LEGACY_SUPABASE_KEYS_DISABLED: "true",
+        }),
+      ),
+    ).toThrow(/Ingen servernyckel/);
   });
 });
 
