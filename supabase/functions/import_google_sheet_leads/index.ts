@@ -1,5 +1,4 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import * as jose from "jsr:@panva/jose@6";
 import { OptionsMiddleware } from "../_shared/cors.ts";
 import { collectServerKeys, isServerKey } from "../_shared/serverKeys.ts";
 import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
@@ -11,27 +10,33 @@ import {
 } from "../_shared/http.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { createErrorResponse, createJsonResponse } from "../_shared/utils.ts";
+import {
+  errorCodeOf,
+  GOOGLE_SERVICE_ACCOUNT_ENV,
+  GoogleIntegrationError,
+  httpStatusForGoogleError,
+  loadServiceAccount,
+  safeErrorMessage,
+} from "../_shared/googleServiceAccount.ts";
+import {
+  GoogleSheetsClient,
+  normalizeHeader,
+  normalizeOrgNumber,
+  orgNumberVariants,
+  rowOrgNumber,
+  selectNewRows,
+  type SheetRow,
+} from "../_shared/sheetLeadImport.ts";
+import { recordJobHeartbeat } from "../_shared/jobHeartbeat.ts";
 
 const RUNNING_STALE_MINUTES = 30;
 const ENRICH_DELAY_MS = 300;
 const MAX_BATCH_SIZE = 1000;
-const GOOGLE_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
-const GOOGLE_SERVICE_ACCOUNT_JSON = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
-const SHEET_STATUS_COLUMNS = [
-  "crm_import_status",
-  "crm_imported_at",
-  "crm_import_run_id",
-  "crm_company_id",
-] as const;
+const JOB_NAME = "import_google_sheet_leads";
+const LOOKUP_CHUNK_SIZE = 200;
 
 type TriggeredBy = "manual" | "scheduled";
 type WritebackStatus = "not_attempted" | "success" | "partial" | "failed";
-
-type ServiceAccountConfig = {
-  client_email: string;
-  private_key: string;
-  token_uri: string;
-};
 
 type ImportFilterConfig = {
   min_revenue_kkr?: number | null;
@@ -120,13 +125,6 @@ type RowStats = {
   duplicates: number[];
   failed: number[];
   prequalified: number[];
-};
-
-type SheetWritebackResult = {
-  status: WritebackStatus;
-  rows_marked: number;
-  rows_failed: number;
-  error?: string | null;
 };
 
 const SWEDISH_COUNTY_CODES: Record<string, string> = {
@@ -594,10 +592,8 @@ function sleep(ms: number) {
 
 function isCronAuthorized(req: Request): boolean {
   const cronSecret = Deno.env.get("CRON_SECRET");
-  const providedSecret =
-    req.headers.get("x-cron-secret") ||
-    new URL(req.url).searchParams.get("secret") ||
-    "";
+  // Bara i rubriken: en hemlighet i URL:en (?secret=) hamnar i loggarna.
+  const providedSecret = req.headers.get("x-cron-secret") || "";
 
   // Konstanttidsjämförelse så att svarstiden inte avslöjar hemligheten.
   return !!cronSecret && isServerKey(providedSecret, [cronSecret]);
@@ -611,16 +607,6 @@ function isServerCaller(req: Request): boolean {
     "",
   );
   return isServerKey(token, collectServerKeys(Deno.env));
-}
-
-function normalizeHeader(header: string) {
-  return header
-    .trim()
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
 }
 
 function capitalizeCity(value: string | undefined) {
@@ -650,167 +636,21 @@ function deriveStateAbbr(row: Record<string, string>) {
   return SWEDISH_COUNTY_CODES[cleaned] || "Z";
 }
 
-function normalizeServiceAccount(): ServiceAccountConfig | null {
-  if (!GOOGLE_SERVICE_ACCOUNT_JSON) {
-    return null;
-  }
-
-  let parsed: ServiceAccountConfig;
-  try {
-    parsed = JSON.parse(GOOGLE_SERVICE_ACCOUNT_JSON) as ServiceAccountConfig;
-  } catch {
-    return null;
-  }
-  if (!parsed.client_email || !parsed.private_key || !parsed.token_uri) {
-    return null;
-  }
-
-  return {
-    ...parsed,
-    private_key: parsed.private_key.replace(/\\n/g, "\n"),
-  };
-}
-
-async function getGoogleAccessToken(serviceAccount: ServiceAccountConfig) {
-  const now = Math.floor(Date.now() / 1000);
-  const privateKey = await jose.importPKCS8(
-    serviceAccount.private_key,
-    "RS256",
-  );
-  const assertion = await new jose.SignJWT({
-    scope: GOOGLE_SHEETS_SCOPE,
-  })
-    .setProtectedHeader({ alg: "RS256", typ: "JWT" })
-    .setIssuer(serviceAccount.client_email)
-    .setSubject(serviceAccount.client_email)
-    .setAudience(serviceAccount.token_uri)
-    .setIssuedAt(now)
-    .setExpirationTime(now + 3600)
-    .sign(privateKey);
-
-  const tokenResponse = await fetch(serviceAccount.token_uri, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }),
-  });
-
-  if (!tokenResponse.ok) {
-    const details = await tokenResponse.text();
-    throw new Error(`Google token exchange failed: ${details}`);
-  }
-
-  const tokenJson = await tokenResponse.json();
-  return tokenJson.access_token as string;
-}
-
-function escapeSheetName(sheetName: string) {
-  return `'${sheetName.replace(/'/g, "''")}'`;
-}
-
-function toColumnLetter(index: number) {
-  let current = index + 1;
-  let letter = "";
-  while (current > 0) {
-    const remainder = (current - 1) % 26;
-    letter = String.fromCharCode(65 + remainder) + letter;
-    current = Math.floor((current - 1) / 26);
-  }
-  return letter;
-}
-
-function parseCsv(csv: string): string[][] {
-  const rows: string[][] = [];
-  let currentRow: string[] = [];
-  let currentValue = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < csv.length; i++) {
-    const char = csv[i];
-    const nextChar = csv[i + 1];
-
-    if (char === '"') {
-      if (inQuotes && nextChar === '"') {
-        currentValue += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-      continue;
-    }
-
-    if (char === "," && !inQuotes) {
-      currentRow.push(currentValue);
-      currentValue = "";
-      continue;
-    }
-
-    if ((char === "\n" || char === "\r") && !inQuotes) {
-      if (char === "\r" && nextChar === "\n") {
-        i++;
-      }
-      currentRow.push(currentValue);
-      rows.push(currentRow);
-      currentRow = [];
-      currentValue = "";
-      continue;
-    }
-
-    currentValue += char;
-  }
-
-  if (currentValue.length > 0 || currentRow.length > 0) {
-    currentRow.push(currentValue);
-    rows.push(currentRow);
-  }
-
-  return rows.filter((row) => row.some((cell) => cell.trim().length > 0));
-}
-
-function extractGoogleSheetId(sheetUrl: string) {
-  try {
-    const url = new URL(sheetUrl);
-    const match = url.pathname.match(/\/spreadsheets\/d\/([^/]+)/);
-    return match?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function buildGoogleSheetCsvUrl(source: LeadImportSource) {
-  const sheetId = extractGoogleSheetId(source.sheet_url);
-  if (!sheetId) {
-    return source.sheet_url;
-  }
-  const gid =
-    source.sheet_gid ||
-    (() => {
-      try {
-        return new URL(source.sheet_url).searchParams.get("gid") || "0";
-      } catch {
-        return "0";
-      }
-    })();
-  return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
-}
-
 function mapRowToCompany(
   row: Record<string, string>,
   sourceRowNumber: number,
   sourceId: number,
   runId: number,
 ): ParsedSheetRow | null {
-  const orgNumber = (
+  // Standardform NNNNNN-NNNN så att samma bolag inte kan läggas in två gånger
+  // bara för att arket skriver numret med eller utan bindestreck.
+  const orgNumber = normalizeOrgNumber(
     row.orgnr ||
-    row.org_number ||
-    row.organisationsnummer ||
-    row.organizationsnummer ||
-    ""
-  )
-    .replace(/\s+/g, "")
-    .trim();
+      row.org_number ||
+      row.organisationsnummer ||
+      row.organizationsnummer ||
+      "",
+  );
   const name = (row.namn || row.name || row.foretagsnamn || "").trim();
 
   if (!orgNumber || !name) {
@@ -1066,247 +906,6 @@ function buildLastRunMessage(rowStats: RowStats) {
   return parts.join(" | ");
 }
 
-async function fetchParsedRows(source: LeadImportSource) {
-  const csvUrl = buildGoogleSheetCsvUrl(source);
-  const response = await fetch(csvUrl);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch Google Sheet CSV (${response.status})`);
-  }
-
-  const csv = await response.text();
-  const rows = parseCsv(csv);
-  if (rows.length < 2) return [];
-
-  const headers = rows[0].map(normalizeHeader);
-  return rows.slice(1).map((values, index) => {
-    const rowRecord: Record<string, string> = {};
-    headers.forEach((header, valueIndex) => {
-      rowRecord[header] = (values[valueIndex] ?? "").trim();
-    });
-
-    return {
-      sourceRowNumber: index + 2,
-      rowRecord,
-    };
-  });
-}
-
-async function fetchGoogleSheetMetadata(
-  source: LeadImportSource,
-  accessToken: string,
-) {
-  const sheetId = extractGoogleSheetId(source.sheet_url);
-  if (!sheetId) {
-    throw new Error("Could not determine Google Sheet ID from sheet_url");
-  }
-
-  const metadataResponse = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets(properties(sheetId,title))`,
-    {
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-      },
-    },
-  );
-
-  if (!metadataResponse.ok) {
-    const details = await metadataResponse.text();
-    throw new Error(`Failed to fetch Google Sheet metadata: ${details}`);
-  }
-
-  const metadata = await metadataResponse.json();
-  const numericGid = Number(source.sheet_gid ?? 0);
-  const matchingSheet = Array.isArray(metadata?.sheets)
-    ? metadata.sheets.find((sheet: { properties?: { sheetId?: number } }) =>
-        source.sheet_gid ? sheet?.properties?.sheetId === numericGid : true,
-      )
-    : null;
-
-  const sheetTitle = matchingSheet?.properties?.title as string | undefined;
-  if (!sheetTitle) {
-    throw new Error("Could not resolve Google Sheet tab title for write-back");
-  }
-
-  return {
-    spreadsheetId: sheetId,
-    sheetTitle,
-  };
-}
-
-async function ensureSheetStatusColumns(
-  spreadsheetId: string,
-  sheetTitle: string,
-  accessToken: string,
-) {
-  const encodedRange = encodeURIComponent(`${escapeSheetName(sheetTitle)}!1:1`);
-  const headerResponse = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodedRange}`,
-    {
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-      },
-    },
-  );
-
-  if (!headerResponse.ok) {
-    const details = await headerResponse.text();
-    throw new Error(`Failed to read Google Sheet headers: ${details}`);
-  }
-
-  const headerPayload = await headerResponse.json();
-  const headers = Array.isArray(headerPayload?.values?.[0])
-    ? (headerPayload.values[0] as string[])
-    : [];
-  const nextHeaders = [...headers];
-
-  for (const columnName of SHEET_STATUS_COLUMNS) {
-    if (!nextHeaders.includes(columnName)) {
-      nextHeaders.push(columnName);
-    }
-  }
-
-  if (nextHeaders.length !== headers.length) {
-    const headerRange = encodeURIComponent(
-      `${escapeSheetName(sheetTitle)}!A1:${toColumnLetter(nextHeaders.length - 1)}1`,
-    );
-    const updateResponse = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${headerRange}?valueInputOption=RAW`,
-      {
-        method: "PUT",
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          range: `${escapeSheetName(sheetTitle)}!A1:${toColumnLetter(nextHeaders.length - 1)}1`,
-          majorDimension: "ROWS",
-          values: [nextHeaders],
-        }),
-      },
-    );
-
-    if (!updateResponse.ok) {
-      const details = await updateResponse.text();
-      throw new Error(
-        `Failed to ensure CRM status columns in Google Sheet: ${details}`,
-      );
-    }
-  }
-
-  return {
-    headers: nextHeaders,
-    statusColumnStartIndex: nextHeaders.indexOf(SHEET_STATUS_COLUMNS[0]),
-  };
-}
-
-async function writeRowsBackToGoogleSheet(
-  source: LeadImportSource,
-  runId: number,
-  rows: ProcessedRowResult[],
-): Promise<SheetWritebackResult> {
-  if (rows.length === 0) {
-    return {
-      status: "not_attempted",
-      rows_marked: 0,
-      rows_failed: 0,
-      error: null,
-    };
-  }
-
-  const serviceAccount = normalizeServiceAccount();
-  if (!serviceAccount) {
-    return {
-      status: "not_attempted",
-      rows_marked: 0,
-      rows_failed: 0,
-      error: null,
-    };
-  }
-
-  try {
-    const accessToken = await getGoogleAccessToken(serviceAccount);
-    const { spreadsheetId, sheetTitle } = await fetchGoogleSheetMetadata(
-      source,
-      accessToken,
-    );
-    const { statusColumnStartIndex } = await ensureSheetStatusColumns(
-      spreadsheetId,
-      sheetTitle,
-      accessToken,
-    );
-
-    const valueRanges = rows.map((row) => {
-      const startColumn = toColumnLetter(statusColumnStartIndex);
-      const endColumn = toColumnLetter(
-        statusColumnStartIndex + SHEET_STATUS_COLUMNS.length - 1,
-      );
-      return {
-        range: `${escapeSheetName(sheetTitle)}!${startColumn}${row.sourceRowNumber}:${endColumn}${row.sourceRowNumber}`,
-        majorDimension: "ROWS",
-        values: [
-          [
-            row.status,
-            row.importedAt ?? "",
-            String(runId),
-            row.companyId != null ? String(row.companyId) : "",
-          ],
-        ],
-      };
-    });
-
-    const writebackResponse = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          valueInputOption: "RAW",
-          data: valueRanges,
-        }),
-      },
-    );
-
-    if (!writebackResponse.ok) {
-      const details = await writebackResponse.text();
-      throw new Error(
-        `Failed to write CRM import status to Google Sheet: ${details}`,
-      );
-    }
-
-    const payload = await writebackResponse.json();
-    const updatedRows = Number(payload?.totalUpdatedRows ?? 0);
-
-    if (updatedRows >= rows.length) {
-      return {
-        status: "success",
-        rows_marked: rows.length,
-        rows_failed: 0,
-        error: null,
-      };
-    }
-
-    return {
-      status: "partial",
-      rows_marked: updatedRows,
-      rows_failed: Math.max(rows.length - updatedRows, 0),
-      error: `Only ${updatedRows} of ${rows.length} rows were updated in Google Sheet`,
-    };
-  } catch (error) {
-    return {
-      status: "failed",
-      rows_marked: 0,
-      rows_failed: rows.length,
-      error:
-        error instanceof Error
-          ? error.message
-          : "Unknown Google Sheet write-back error",
-    };
-  }
-}
-
 async function enrichImportedCompanies(companyIds: number[], req: Request) {
   const functionUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/enrich_company`;
   const results: Array<{
@@ -1413,6 +1012,77 @@ async function handleRetryEnrichment(runId: number, req: Request) {
   });
 }
 
+function sheetsClientFor(source: LeadImportSource) {
+  // Kastar not_configured/invalid_config om hemligheten saknas eller är fel.
+  const account = loadServiceAccount(Deno.env.get(GOOGLE_SERVICE_ACCOUNT_ENV));
+  return new GoogleSheetsClient(account, source);
+}
+
+/**
+ * Slår upp vilka skrivsätt av organisationsnummer som redan finns i CRM:et
+ * eller spärrlistan. Värdet är företagets id (null för spärrlistan).
+ */
+async function lookupKnownOrgNumbers(
+  variants: string[],
+): Promise<Map<string, number | null>> {
+  const known = new Map<string, number | null>();
+  for (let start = 0; start < variants.length; start += LOOKUP_CHUNK_SIZE) {
+    const chunk = variants.slice(start, start + LOOKUP_CHUNK_SIZE);
+    const [companies, blocked] = await Promise.all([
+      supabaseAdmin
+        .from("companies")
+        .select("id, org_number")
+        .in("org_number", chunk),
+      supabaseAdmin
+        .from("import_blocklist")
+        .select("org_number")
+        .in("org_number", chunk),
+    ]);
+    if (companies.error) {
+      throw new Error(
+        `Kunde inte kontrollera dubbletter i CRM: ${companies.error.message}`,
+      );
+    }
+    if (blocked.error) {
+      throw new Error(`Kunde inte läsa spärrlistan: ${blocked.error.message}`);
+    }
+    for (const row of blocked.data ?? []) {
+      if (row.org_number) known.set(String(row.org_number), null);
+    }
+    for (const row of companies.data ?? []) {
+      if (row.org_number) known.set(String(row.org_number), Number(row.id));
+    }
+  }
+  return known;
+}
+
+function knownCompanyId(
+  known: Map<string, number | null>,
+  orgNumber: string,
+): { known: boolean; companyId: number | null } {
+  for (const variant of orgNumberVariants(orgNumber)) {
+    if (known.has(variant)) {
+      return { known: true, companyId: known.get(variant) ?? null };
+    }
+  }
+  return { known: false, companyId: null };
+}
+
+async function heartbeatForRun(
+  startedAt: string,
+  status: "ok" | "failed",
+  message: string,
+  meta: Record<string, unknown>,
+) {
+  await recordJobHeartbeat(supabaseAdmin, {
+    job: JOB_NAME,
+    status,
+    startedAt,
+    message,
+    meta,
+  });
+}
+
 async function handleImportNext(
   source: LeadImportSource,
   batchSize: number,
@@ -1431,23 +1101,21 @@ async function handleImportNext(
     );
   }
 
+  const startedAt = new Date().toISOString();
   const run = await createRun(claimedSource, triggeredBy, batchSize);
 
   try {
-    const parsedRows = await fetchParsedRows(claimedSource);
+    const sheets = sheetsClientFor(claimedSource);
+    const parsedRows: SheetRow[] = await sheets.readRows();
     const filterConfig: ImportFilterConfig = claimedSource.filter_config ?? {};
 
-    // Pre-filter strategy: scan ALL remaining rows, apply filters, and
-    // collect up to batchSize candidates. The row pointer (last_imported_row)
-    // is NOT used to skip rows — instead we rely on the duplicate check
-    // (companies table) + blocklist to skip already-processed rows.
-    //
-    // This means changing filters will re-evaluate ALL rows from the start
-    // of the sheet. Previously imported/blocked rows are skipped instantly
-    // by the org_number checks, so the only cost is the filter evaluation
-    // itself (fast, no API calls).
-    let pendingRows: typeof parsedRows;
+    // Välj bara rader som verkligen är nya: redan markerade i arket, redan i
+    // CRM:et/spärrlistan och dubbletter inom arket sorteras bort innan batchen
+    // fylls. Annars valdes samma redan importerade rader vid varje körning och
+    // importen kom aldrig framåt.
+    let pendingRows: SheetRow[];
     let rowsSkippedByPreFilter = 0;
+    let rowsSkippedAlreadyImported = 0;
 
     if (range) {
       pendingRows = parsedRows.filter(
@@ -1456,76 +1124,67 @@ async function handleImportNext(
           row.sourceRowNumber <= range.endRow,
       );
     } else {
-      const candidates: typeof parsedRows = [];
-
-      for (const row of parsedRows) {
-        // Quick mappability check
-        const name = (
-          row.rowRecord.namn ||
-          row.rowRecord.name ||
-          row.rowRecord.foretagsnamn ||
-          ""
-        ).trim();
-        const orgNumber = (
-          row.rowRecord.orgnr ||
-          row.rowRecord.org_number ||
-          row.rowRecord.organisationsnummer ||
-          ""
-        ).trim();
-        if (!name || !orgNumber) {
-          rowsSkippedByPreFilter++;
-          continue;
-        }
-
-        const filterResult = applyImportFilters(row.rowRecord, filterConfig);
-        if (filterResult.skip) {
-          rowsSkippedByPreFilter++;
-          continue;
-        }
-
-        candidates.push(row);
-        if (candidates.length >= batchSize) break;
-      }
-
-      pendingRows = candidates;
+      const selection = await selectNewRows(parsedRows, {
+        batchSize,
+        passesFilter: (row) => !applyImportFilters(row, filterConfig).skip,
+        lookupKnown: async (variants) =>
+          new Set((await lookupKnownOrgNumbers(variants)).keys()),
+      });
+      pendingRows = selection.candidates;
+      rowsSkippedByPreFilter =
+        selection.skippedUnmappable + selection.skippedFiltered;
+      rowsSkippedAlreadyImported =
+        selection.skippedAlreadyMarked +
+        selection.skippedKnown +
+        selection.skippedInSheetDuplicates;
     }
 
     if (pendingRows.length === 0) {
+      const message = `Inga nya rader att importera (${parsedRows.length} rader i arket, ${rowsSkippedAlreadyImported} redan importerade/dubbletter, ${rowsSkippedByPreFilter} bortfiltrerade).`;
       await finalizeRun(claimedSource, run.id, {
         status: "success",
-        rows_scanned: 0,
+        rows_scanned: parsedRows.length,
         rows_inserted: 0,
-        rows_skipped_duplicates: 0,
-        rows_skipped_filtered: 0,
+        rows_skipped_duplicates: rowsSkippedAlreadyImported,
+        rows_skipped_filtered: rowsSkippedByPreFilter,
         rows_failed: 0,
         actual_batch_size: 0,
         imported_company_ids: [],
         sheet_writeback_status: "not_attempted",
         sheet_rows_marked: 0,
         sheet_rows_failed: 0,
-        error_summary: "No rows left to import",
+        error_summary: null,
+        last_run_message: message,
       });
+      await heartbeatForRun(startedAt, "ok", message, { run_id: run.id });
 
       return createJsonResponse({
         source_id: claimedSource.id,
         run_id: run.id,
-        rows_scanned: 0,
+        status: "success",
+        rows_scanned: parsedRows.length,
         rows_inserted: 0,
-        rows_skipped_duplicates: 0,
-        rows_skipped_filtered: 0,
+        rows_skipped_duplicates: rowsSkippedAlreadyImported,
+        rows_skipped_filtered: rowsSkippedByPreFilter,
         rows_failed: 0,
         actual_batch_size: 0,
         imported_company_ids: [],
         enrichment_results: [],
-        ...(range
-          ? {}
-          : { last_imported_row: claimedSource.last_imported_row }),
         sheet_writeback_status: "not_attempted",
         sheet_rows_marked: 0,
         sheet_rows_failed: 0,
-        message: "No rows left to import",
+        message,
       });
     }
+
+    const known = await lookupKnownOrgNumbers([
+      ...new Set(
+        pendingRows.flatMap((row) =>
+          orgNumberVariants(rowOrgNumber(row.rowRecord)),
+        ),
+      ),
+    ]);
+    const seenInBatch = new Set<string>();
 
     const importedCompanyIds: number[] = [];
     const processedRows: ProcessedRowResult[] = [];
@@ -1538,6 +1197,19 @@ async function handleImportNext(
     const serperApiKey = filterConfig.pre_qualify_website
       ? Deno.env.get("SERPER_API_KEY")
       : null;
+
+    const markDuplicate = (
+      sourceRowNumber: number,
+      companyId: number | null,
+    ) => {
+      rowsSkippedDuplicates++;
+      processedRows.push({
+        sourceRowNumber,
+        status: "duplicate",
+        companyId,
+        importedAt: null,
+      });
+    };
 
     for (const pendingRow of pendingRows) {
       const mapped = mapRowToCompany(
@@ -1576,52 +1248,18 @@ async function handleImportNext(
         continue;
       }
 
-      const { data: existing, error: existingError } = await supabaseAdmin
-        .from("companies")
-        .select("id")
-        .eq("org_number", mapped.company.org_number)
-        .maybeSingle();
-
-      if (existingError) {
-        rowsFailed++;
-        errors.push(
-          `Row ${pendingRow.sourceRowNumber}: ${existingError.message}`,
-        );
-        processedRows.push({
-          sourceRowNumber: pendingRow.sourceRowNumber,
-          status: "failed",
-          companyId: null,
-          importedAt: null,
-        });
+      const orgNumber = mapped.company.org_number;
+      if (seenInBatch.has(orgNumber)) {
+        markDuplicate(pendingRow.sourceRowNumber, null);
         continue;
       }
+      seenInBatch.add(orgNumber);
 
-      if (existing) {
-        rowsSkippedDuplicates++;
-        processedRows.push({
-          sourceRowNumber: pendingRow.sourceRowNumber,
-          status: "duplicate",
-          companyId: Number(existing.id),
-          importedAt: new Date().toISOString(),
-        });
-        continue;
-      }
-
-      // Check blocklist (previously deleted imported companies)
-      const { data: blocked } = await supabaseAdmin
-        .from("import_blocklist")
-        .select("id")
-        .eq("org_number", mapped.company.org_number)
-        .maybeSingle();
-
-      if (blocked) {
-        rowsSkippedDuplicates++;
-        processedRows.push({
-          sourceRowNumber: pendingRow.sourceRowNumber,
-          status: "duplicate",
-          companyId: null,
-          importedAt: null,
-        });
+      // Finns redan i CRM:et eller på spärrlistan (tidigare raderade
+      // importerade bolag), oavsett om numret lagrats med bindestreck eller ej.
+      const existing = knownCompanyId(known, orgNumber);
+      if (existing.known) {
+        markDuplicate(pendingRow.sourceRowNumber, existing.companyId);
         continue;
       }
 
@@ -1681,6 +1319,13 @@ async function handleImportNext(
         .select("id")
         .single();
 
+      // Unik-index på org_number: en parallell körning hann före. Det är en
+      // dubblett, inte ett fel.
+      if (insertError?.code === "23505") {
+        markDuplicate(pendingRow.sourceRowNumber, null);
+        continue;
+      }
+
       if (insertError || !inserted) {
         rowsFailed++;
         errors.push(
@@ -1706,11 +1351,7 @@ async function handleImportNext(
       });
     }
 
-    const writebackResult = await writeRowsBackToGoogleSheet(
-      claimedSource,
-      run.id,
-      processedRows,
-    );
+    const writebackResult = await sheets.writeBack(run.id, processedRows);
     const rowStats = buildRowStats(pendingRows, processedRows);
     const lastRunMessage = buildLastRunMessage(rowStats);
 
@@ -1732,21 +1373,21 @@ async function handleImportNext(
           : "failed"
         : "success";
 
+    // Återskrivningsfelet tas alltid med, även när inget annat gick fel:
+    // annars syns det bara i en kolumn ingen tittar på.
+    const problems = [
+      ...errors,
+      ...(writebackResult.error ? [writebackResult.error] : []),
+      ...enrichmentFailures.map(
+        (failure) =>
+          `Company ${failure.company_id}: ${failure.error || "enrichment failed"}`,
+      ),
+    ];
     const errorSummary =
-      errors.length > 0 || enrichmentFailures.length > 0
-        ? [
-            ...errors,
-            ...(writebackResult.error ? [writebackResult.error] : []),
-            ...enrichmentFailures.map(
-              (failure) =>
-                `Company ${failure.company_id}: ${failure.error || "enrichment failed"}`,
-            ),
-          ]
-            .slice(0, 20)
-            .join(" | ")
-        : null;
+      problems.length > 0 ? problems.slice(0, 20).join(" | ") : null;
 
-    const totalScanned = pendingRows.length + rowsSkippedByPreFilter;
+    const totalScanned =
+      pendingRows.length + rowsSkippedByPreFilter + rowsSkippedAlreadyImported;
     const totalFiltered =
       rowsSkippedFiltered + rowsSkippedPrequalified + rowsSkippedByPreFilter;
 
@@ -1754,7 +1395,8 @@ async function handleImportNext(
       status,
       rows_scanned: totalScanned,
       rows_inserted: rowsInserted,
-      rows_skipped_duplicates: rowsSkippedDuplicates,
+      rows_skipped_duplicates:
+        rowsSkippedDuplicates + rowsSkippedAlreadyImported,
       rows_skipped_filtered: totalFiltered,
       rows_failed: rowsFailed,
       actual_batch_size: pendingRows.length,
@@ -1764,15 +1406,26 @@ async function handleImportNext(
       sheet_rows_failed: writebackResult.rows_failed,
       sheet_writeback_error: writebackResult.error ?? null,
       error_summary: errorSummary,
-      last_run_message: lastRunMessage,
+      last_run_message: errorSummary
+        ? `${lastRunMessage} | Problem: ${errorSummary.slice(0, 300)}`
+        : lastRunMessage,
     });
+    await heartbeatForRun(
+      startedAt,
+      status === "success" ? "ok" : "failed",
+      status === "success"
+        ? `${rowsInserted} nya leads importerade`
+        : `Import ${status}: ${errorSummary ?? lastRunMessage}`,
+      { run_id: run.id, inserted: rowsInserted, status },
+    );
 
     return createJsonResponse({
       source_id: claimedSource.id,
       run_id: run.id,
       rows_scanned: totalScanned,
       rows_inserted: rowsInserted,
-      rows_skipped_duplicates: rowsSkippedDuplicates,
+      rows_skipped_duplicates:
+        rowsSkippedDuplicates + rowsSkippedAlreadyImported,
       rows_skipped_filtered: rowsSkippedFiltered,
       rows_skipped_prequalified: rowsSkippedPrequalified,
       rows_skipped_by_pre_filter: rowsSkippedByPreFilter,
@@ -1785,6 +1438,7 @@ async function handleImportNext(
       sheet_rows_failed: writebackResult.rows_failed,
       sheet_writeback_error: writebackResult.error ?? null,
       status,
+      error_summary: errorSummary,
       row_stats: {
         scanned_rows: rowStats.scanned,
         imported_rows: rowStats.imported,
@@ -1795,26 +1449,80 @@ async function handleImportNext(
       last_run_message: lastRunMessage,
     });
   } catch (error) {
-    const errorMessage =
-      error instanceof Error ? error.message : "Unknown import error";
+    const errorMessage = safeErrorMessage(error, "Okänt importfel");
+    const code = errorCodeOf(error);
+    console.error(
+      `${JOB_NAME}: run ${run.id} failed: ${code}: ${errorMessage}`,
+    );
 
-    await finalizeRun(claimedSource, run.id, {
-      status: "failed",
-      rows_scanned: 0,
-      rows_inserted: 0,
-      rows_skipped_duplicates: 0,
-      rows_skipped_filtered: 0,
-      rows_failed: 1,
-      actual_batch_size: 0,
-      imported_company_ids: [],
-      sheet_writeback_status: "failed",
-      sheet_rows_marked: 0,
-      sheet_rows_failed: 0,
-      sheet_writeback_error: errorMessage,
-      error_summary: errorMessage,
+    try {
+      await finalizeRun(claimedSource, run.id, {
+        status: "failed",
+        rows_scanned: 0,
+        rows_inserted: 0,
+        rows_skipped_duplicates: 0,
+        rows_skipped_filtered: 0,
+        rows_failed: 0,
+        actual_batch_size: 0,
+        imported_company_ids: [],
+        sheet_writeback_status: "not_attempted",
+        sheet_rows_marked: 0,
+        sheet_rows_failed: 0,
+        sheet_writeback_error: null,
+        error_summary: errorMessage,
+        last_run_message: errorMessage,
+      });
+    } catch (finalizeError) {
+      // Källan blir annars kvar som "running" tills den räknas som gammal.
+      console.error(
+        `${JOB_NAME}: kunde inte avsluta körning ${run.id}:`,
+        safeErrorMessage(finalizeError, "okänt fel"),
+      );
+    }
+    await heartbeatForRun(startedAt, "failed", errorMessage, {
+      run_id: run.id,
+      code,
     });
 
-    throw error;
+    return createErrorResponse(
+      error instanceof GoogleIntegrationError
+        ? httpStatusForGoogleError(error.code)
+        : 500,
+      errorMessage,
+      { code, run_id: run.id },
+    );
+  }
+}
+
+/** Kontrollerar nyckel och delning utan att importera något. */
+async function handleHealthCheck(sourceId?: number) {
+  const startedAt = new Date().toISOString();
+  const source = await fetchSourceById(sourceId);
+  if (!source) {
+    return createErrorResponse(404, "Active Google Sheet source not found");
+  }
+  try {
+    const { sheetTitle } = await sheetsClientFor(source).resolveTab();
+    const message = `Kalkylarket nås (flik "${sheetTitle}")`;
+    await heartbeatForRun(startedAt, "ok", message, {
+      operation: "health_check",
+      source_id: source.id,
+    });
+    return createJsonResponse({ ok: true, message, source_id: source.id });
+  } catch (error) {
+    const message = safeErrorMessage(error, "Kontrollen misslyckades");
+    const code = errorCodeOf(error);
+    await heartbeatForRun(startedAt, "failed", message, {
+      operation: "health_check",
+      source_id: source.id,
+      code,
+    });
+    return createJsonResponse({
+      ok: false,
+      code,
+      message,
+      source_id: source.id,
+    });
   }
 }
 
@@ -1824,7 +1532,12 @@ async function handleRequest(req: Request, triggeredBy: TriggeredBy) {
     getEnumField(body, "action", [
       "import_next",
       "retry_enrichment",
+      "health_check",
     ] as const) || "import_next";
+
+  if (action === "health_check") {
+    return handleHealthCheck(getPositiveIntegerField(body, "source_id"));
+  }
 
   if (action === "retry_enrichment") {
     const runId = getPositiveIntegerField(body, "run_id", {
@@ -1908,7 +1621,10 @@ Deno.serve(async (req: Request) =>
         caller.kind === "server" ? "scheduled" : "manual",
       );
     } catch (error) {
-      console.error("import_google_sheet_leads error:", error);
+      console.error(
+        "import_google_sheet_leads error:",
+        safeErrorMessage(error, "okänt fel"),
+      );
       return errorResponseFromUnknown(error);
     }
   }),

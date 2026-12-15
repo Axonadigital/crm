@@ -1,13 +1,25 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import * as jose from "jsr:@panva/jose@6";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { AuthMiddleware, UserMiddleware } from "../_shared/authentication.ts";
+import {
+  calendarConfigFromEnv,
+  GoogleCalendarClient,
+  syncedState,
+  syncStateFromError,
+  type GoogleSyncState,
+} from "../_shared/googleCalendar.ts";
+import { recordJobHeartbeat } from "../_shared/jobHeartbeat.ts";
 
-type CalendarAction = "create" | "update" | "delete";
+type CalendarAction = "create" | "update" | "delete" | "health_check";
 
-const VALID_ACTIONS: CalendarAction[] = ["create", "update", "delete"];
+const VALID_ACTIONS: CalendarAction[] = [
+  "create",
+  "update",
+  "delete",
+  "health_check",
+];
 const VALID_STATUSES = ["scheduled", "completed", "cancelled"] as const;
 const VALID_SOURCES = ["crm", "calcom", "google"] as const;
 const MAX_TITLE_LENGTH = 500;
@@ -33,12 +45,6 @@ type CalendarEventPayload = {
   meet_link?: string | null;
   attendees?: Array<{ email: string; name?: string }>;
   metadata?: Record<string, unknown> | null;
-};
-
-type ServiceAccountConfig = {
-  client_email: string;
-  private_key: string;
-  token_uri: string;
 };
 
 // --- Input Validation ---
@@ -237,10 +243,9 @@ function validatePayload(
   return { valid: true, data: payload as CalendarEventPayload };
 }
 
-// --- Google Calendar Helpers ---
+// --- Google Calendar (CRM → Google, envägs) ---
 
-const GOOGLE_CALENDAR_ID = Deno.env.get("GOOGLE_CALENDAR_ID");
-const GOOGLE_SERVICE_ACCOUNT_JSON = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
+const JOB_NAME = "calendar_sync";
 
 function normalizeIso(value: string | undefined) {
   if (!value) return undefined;
@@ -251,22 +256,6 @@ function normalizeIso(value: string | undefined) {
   return date.toISOString();
 }
 
-function normalizeServiceAccount(): ServiceAccountConfig | null {
-  if (!GOOGLE_SERVICE_ACCOUNT_JSON) {
-    return null;
-  }
-  const parsed = JSON.parse(
-    GOOGLE_SERVICE_ACCOUNT_JSON,
-  ) as ServiceAccountConfig;
-  if (!parsed.client_email || !parsed.private_key || !parsed.token_uri) {
-    return null;
-  }
-  return {
-    ...parsed,
-    private_key: parsed.private_key.replace(/\\n/g, "\n"),
-  };
-}
-
 async function sha256Hex(input: string) {
   const encoded = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest("SHA-256", encoded);
@@ -275,156 +264,43 @@ async function sha256Hex(input: string) {
     .join("");
 }
 
-async function getGoogleAccessToken(serviceAccount: ServiceAccountConfig) {
-  const now = Math.floor(Date.now() / 1000);
-  const privateKey = await jose.importPKCS8(
-    serviceAccount.private_key,
-    "RS256",
-  );
-  const assertion = await new jose.SignJWT({
-    scope: "https://www.googleapis.com/auth/calendar",
-  })
-    .setProtectedHeader({ alg: "RS256", typ: "JWT" })
-    .setIssuer(serviceAccount.client_email)
-    .setSubject(serviceAccount.client_email)
-    .setAudience(serviceAccount.token_uri)
-    .setIssuedAt(now)
-    .setExpirationTime(now + 3600)
-    .sign(privateKey);
-
-  const tokenResponse = await fetch(serviceAccount.token_uri, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }),
-  });
-
-  if (!tokenResponse.ok) {
-    const details = await tokenResponse.text();
-    throw new Error(`Google token exchange failed: ${details}`);
-  }
-
-  const tokenJson = await tokenResponse.json();
-  return tokenJson.access_token as string;
-}
-
-function buildGoogleEventBody(payload: CalendarEventPayload) {
-  const timeZone = payload.time_zone ?? "Europe/Stockholm";
-  return {
-    summary: payload.title ?? "CRM meeting",
-    description: payload.description ?? "",
-    start: {
-      dateTime: payload.starts_at,
-      timeZone,
-    },
-    end: {
-      dateTime: payload.ends_at,
-      timeZone,
-    },
-    attendees: (payload.attendees ?? []).map((attendee) => ({
-      email: attendee.email,
-      displayName: attendee.name,
-    })),
-    conferenceData: {
-      createRequest: {
-        requestId: crypto.randomUUID(),
-        conferenceSolutionKey: { type: "hangoutsMeet" },
-      },
-    },
-  };
-}
-
-function extractMeetLink(googleEvent: any): string | null {
-  if (googleEvent?.hangoutLink) {
-    return googleEvent.hangoutLink as string;
-  }
-
-  const entryPoints = googleEvent?.conferenceData?.entryPoints;
-  if (Array.isArray(entryPoints)) {
-    const video = entryPoints.find(
-      (entry: any) => entry.entryPointType === "video",
+/**
+ * Kör en Google-operation och returnerar alltid ett synkläge i stället för
+ * att kasta. Varje försök ger en statusrad (heartbeat) så att driftvakten och
+ * CRM:ets statusrad ser när hemligheten saknas eller Google nekar.
+ */
+async function syncToGoogle<T>(
+  operation: string,
+  run: (client: GoogleCalendarClient) => Promise<T>,
+): Promise<{ result: T | null; state: GoogleSyncState }> {
+  const startedAt = new Date().toISOString();
+  try {
+    const client = new GoogleCalendarClient(
+      calendarConfigFromEnv((name) => Deno.env.get(name)),
     );
-    if (video?.uri) {
-      return video.uri as string;
-    }
+    const result = await run(client);
+    await recordJobHeartbeat(supabaseAdmin, {
+      job: JOB_NAME,
+      status: "ok",
+      startedAt,
+      message: `Google-kalendern: ${operation} ok`,
+      meta: { operation },
+    });
+    return { result, state: syncedState() };
+  } catch (error) {
+    const state = syncStateFromError(error);
+    console.error(
+      `calendar_sync ${operation}: ${state.code}: ${state.message}`,
+    );
+    await recordJobHeartbeat(supabaseAdmin, {
+      job: JOB_NAME,
+      status: "failed",
+      startedAt,
+      message: state.message ?? "Synk mot Google misslyckades",
+      meta: { operation, code: state.code },
+    });
+    return { result: null, state };
   }
-
-  return null;
-}
-
-async function createGoogleEvent(payload: CalendarEventPayload) {
-  const serviceAccount = normalizeServiceAccount();
-  if (!serviceAccount || !GOOGLE_CALENDAR_ID) {
-    return { google_event_id: null, meet_link: null };
-  }
-
-  const token = await getGoogleAccessToken(serviceAccount);
-  const response = await fetch(
-    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
-      GOOGLE_CALENDAR_ID,
-    )}/events?conferenceDataVersion=1`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(buildGoogleEventBody(payload)),
-    },
-  );
-
-  if (!response.ok) {
-    const details = await response.text();
-    throw new Error(`Failed to create Google event: ${details}`);
-  }
-
-  const googleEvent = await response.json();
-  return {
-    google_event_id: googleEvent.id as string,
-    meet_link: extractMeetLink(googleEvent),
-  };
-}
-
-async function updateGoogleEvent(
-  googleEventId: string,
-  payload: CalendarEventPayload,
-  cancelOnly = false,
-) {
-  const serviceAccount = normalizeServiceAccount();
-  if (!serviceAccount || !GOOGLE_CALENDAR_ID) {
-    return { meet_link: payload.meet_link ?? null };
-  }
-
-  const token = await getGoogleAccessToken(serviceAccount);
-  const body = cancelOnly
-    ? { status: "cancelled" }
-    : buildGoogleEventBody(payload);
-
-  const response = await fetch(
-    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
-      GOOGLE_CALENDAR_ID,
-    )}/events/${encodeURIComponent(googleEventId)}?conferenceDataVersion=1`,
-    {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    },
-  );
-
-  if (!response.ok) {
-    const details = await response.text();
-    throw new Error(`Failed to update Google event: ${details}`);
-  }
-
-  const googleEvent = await response.json();
-  return {
-    meet_link: extractMeetLink(googleEvent),
-  };
 }
 
 // --- CRM Calendar Event CRUD ---
@@ -463,11 +339,20 @@ async function createCalendarEvent(
     }),
   );
 
-  const googleData = await createGoogleEvent({
-    ...payload,
-    starts_at: startsAt,
-    ends_at: endsAt,
-  });
+  const status = payload.status ?? "scheduled";
+  const google =
+    status === "cancelled"
+      ? { result: null, state: null }
+      : await syncToGoogle("create", (client) =>
+          client.createEvent({
+            title: payload.title,
+            description: payload.description,
+            starts_at: startsAt,
+            ends_at: endsAt,
+            time_zone: payload.time_zone,
+            attendees: payload.attendees,
+          }),
+        );
 
   const recordToInsert = {
     title: payload.title ?? "Meeting",
@@ -478,17 +363,18 @@ async function createCalendarEvent(
     contact_id: payload.contact_id ?? null,
     company_id: payload.company_id ?? null,
     sales_id: payload.sales_id ?? saleId,
-    status: payload.status ?? "scheduled",
+    status,
     source: payload.source ?? "crm",
-    google_event_id: googleData.google_event_id,
+    google_event_id: google.result?.google_event_id ?? null,
     calcom_event_id: payload.calcom_event_id ?? null,
     meeting_provider: payload.meeting_provider ?? "google_meet",
-    meet_link: googleData.meet_link ?? payload.meet_link ?? null,
+    meet_link: google.result?.meet_link ?? payload.meet_link ?? null,
     attendees: payload.attendees ?? [],
     metadata: {
       ...(payload.metadata ?? {}),
       payload_hash: payloadHash,
       synced_at: new Date().toISOString(),
+      ...(google.state ? { google_sync: google.state } : {}),
     },
   };
 
@@ -499,10 +385,16 @@ async function createCalendarEvent(
     .single();
 
   if (error || !data) {
+    // Mötet finns i Google men inte i CRM:et: ställ in det igen så att det
+    // inte blir ett spökmöte i kalendern.
+    const orphanId = google.result?.google_event_id;
+    if (orphanId) {
+      await syncToGoogle("rollback", (client) => client.cancelEvent(orphanId));
+    }
     throw new Error(error?.message ?? "Failed to insert calendar event");
   }
 
-  return data;
+  return { data, sync: google.state };
 }
 
 async function updateCalendarEvent(
@@ -522,6 +414,9 @@ async function updateCalendarEvent(
 
   const startsAt = normalizeIso(payload.starts_at) ?? existing.starts_at;
   const endsAt = normalizeIso(payload.ends_at) ?? existing.ends_at;
+  const nextStatus = cancelOnly
+    ? "cancelled"
+    : (payload.status ?? existing.status);
 
   const payloadHash = await sha256Hex(
     JSON.stringify({
@@ -529,29 +424,53 @@ async function updateCalendarEvent(
       title: payload.title ?? existing.title,
       starts_at: startsAt,
       ends_at: endsAt,
-      status: cancelOnly ? "cancelled" : (payload.status ?? existing.status),
+      status: nextStatus,
       attendees: payload.attendees ?? existing.attendees ?? [],
     }),
   );
 
+  const googleInput = {
+    title: payload.title ?? existing.title,
+    description:
+      payload.description === undefined
+        ? existing.description
+        : payload.description,
+    starts_at: startsAt,
+    ends_at: endsAt,
+    time_zone: payload.time_zone ?? existing.time_zone,
+    attendees: payload.attendees ?? existing.attendees ?? [],
+  };
+
+  const existingGoogleId: string | null = existing.google_event_id ?? null;
+  let googleEventId = existingGoogleId;
   let meetLink: string | null = existing.meet_link;
-  if (existing.google_event_id) {
-    const googleUpdate = await updateGoogleEvent(
-      existing.google_event_id,
-      {
-        ...existing,
-        ...payload,
-        starts_at: startsAt,
-        ends_at: endsAt,
-      },
-      cancelOnly,
+  let syncState: GoogleSyncState | null = null;
+
+  if (existingGoogleId) {
+    if (nextStatus === "cancelled") {
+      ({ state: syncState } = await syncToGoogle("cancel", (client) =>
+        client.cancelEvent(existingGoogleId),
+      ));
+    } else {
+      const update = await syncToGoogle("update", (client) =>
+        client.updateEvent(existingGoogleId, googleInput),
+      );
+      syncState = update.state;
+      meetLink = update.result?.meet_link ?? meetLink;
+    }
+  } else if (nextStatus !== "cancelled") {
+    // Mötet skapades när kopplingen inte fungerade: lägg in det i Google nu.
+    const created = await syncToGoogle("create", (client) =>
+      client.createEvent(googleInput),
     );
-    meetLink = googleUpdate.meet_link ?? meetLink;
+    syncState = created.state;
+    googleEventId = created.result?.google_event_id ?? null;
+    meetLink = created.result?.meet_link ?? meetLink;
   }
 
   const updateRecord = {
     title: payload.title ?? existing.title,
-    description: payload.description ?? existing.description,
+    description: googleInput.description,
     starts_at: startsAt,
     ends_at: endsAt,
     time_zone: payload.time_zone ?? existing.time_zone ?? "Europe/Stockholm",
@@ -563,7 +482,8 @@ async function updateCalendarEvent(
       payload.company_id === undefined
         ? existing.company_id
         : payload.company_id,
-    status: cancelOnly ? "cancelled" : (payload.status ?? existing.status),
+    status: nextStatus,
+    google_event_id: googleEventId,
     meeting_provider: payload.meeting_provider ?? existing.meeting_provider,
     meet_link: payload.meet_link ?? meetLink,
     attendees: payload.attendees ?? existing.attendees ?? [],
@@ -572,6 +492,7 @@ async function updateCalendarEvent(
       ...(payload.metadata ?? {}),
       payload_hash: payloadHash,
       synced_at: new Date().toISOString(),
+      ...(syncState ? { google_sync: syncState } : {}),
     },
     updated_at: new Date().toISOString(),
   };
@@ -587,10 +508,16 @@ async function updateCalendarEvent(
     throw new Error(error?.message ?? "Failed to update calendar event");
   }
 
-  return data;
+  return { data, sync: syncState };
 }
 
 // --- Main Handler ---
+
+function jsonResponse(body: unknown) {
+  return new Response(JSON.stringify(body), {
+    headers: { "Content-Type": "application/json", ...corsHeaders },
+  });
+}
 
 Deno.serve(async (req: Request) =>
   OptionsMiddleware(req, async (req) =>
@@ -633,6 +560,16 @@ Deno.serve(async (req: Request) =>
             );
           }
 
+          if (action === "health_check") {
+            const check = await syncToGoogle("health_check", (client) =>
+              client.checkAccess(),
+            );
+            return jsonResponse({
+              sync: check.state,
+              calendar: check.result?.calendar ?? null,
+            });
+          }
+
           const id = body.id;
           const rawPayload =
             body.data !== undefined && body.data !== null ? body.data : {};
@@ -649,10 +586,9 @@ Deno.serve(async (req: Request) =>
             if (!validation.valid) {
               return createErrorResponse(400, validation.error);
             }
-            const data = await createCalendarEvent(user.id, validation.data);
-            return new Response(JSON.stringify({ data }), {
-              headers: { "Content-Type": "application/json", ...corsHeaders },
-            });
+            return jsonResponse(
+              await createCalendarEvent(user.id, validation.data),
+            );
           }
 
           if (action === "update") {
@@ -669,10 +605,9 @@ Deno.serve(async (req: Request) =>
             if (!validation.valid) {
               return createErrorResponse(400, validation.error);
             }
-            const data = await updateCalendarEvent(id, validation.data, false);
-            return new Response(JSON.stringify({ data }), {
-              headers: { "Content-Type": "application/json", ...corsHeaders },
-            });
+            return jsonResponse(
+              await updateCalendarEvent(id, validation.data, false),
+            );
           }
 
           if (action === "delete") {
@@ -682,18 +617,15 @@ Deno.serve(async (req: Request) =>
                 "id must be a positive integer for delete action",
               );
             }
-            const data = await updateCalendarEvent(id, {}, true);
-            return new Response(JSON.stringify({ data }), {
-              headers: { "Content-Type": "application/json", ...corsHeaders },
-            });
+            return jsonResponse(await updateCalendarEvent(id, {}, true));
           }
 
           return createErrorResponse(400, "Invalid action");
         } catch (error) {
-          return createErrorResponse(
-            500,
-            error instanceof Error ? error.message : "Calendar sync failed",
-          );
+          const message =
+            error instanceof Error ? error.message : "Calendar sync failed";
+          console.error("calendar_sync error:", message);
+          return createErrorResponse(500, message);
         }
       }),
     ),
