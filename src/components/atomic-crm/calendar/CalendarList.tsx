@@ -22,6 +22,7 @@ import { CalendarForm } from "./CalendarForm";
 import { Form, CreateBase } from "ra-core";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import type { CalendarEvent } from "./types";
+import { GoogleIntegrationStatus } from "../misc/GoogleIntegrationStatus";
 
 const GOOGLE_EMBED_TIMEOUT_MS = 8000;
 
@@ -156,6 +157,8 @@ export const CalendarList = () => {
           {translate("resources.calendar_events.action.create")}
         </Button>
       </div>
+
+      <GoogleIntegrationStatus kind="calendar" />
 
       {googleCalendarEmbedUrl ? (
         <div className="flex flex-wrap gap-2 text-sm">

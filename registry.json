@@ -654,6 +654,10 @@
           "type": "registry:component"
         },
         {
+          "path": "src/components/atomic-crm/misc/GoogleIntegrationStatus.tsx",
+          "type": "registry:component"
+        },
+        {
           "path": "src/components/atomic-crm/misc/EditSheet.tsx",
           "type": "registry:component"
         },
@@ -1339,6 +1343,10 @@
         },
         {
           "path": "src/components/atomic-crm/companies/ScanWebsiteButton.tsx",
+          "type": "registry:component"
+        },
+        {
+          "path": "src/components/atomic-crm/companies/ReportQualityPanel.tsx",
           "type": "registry:component"
         },
         {

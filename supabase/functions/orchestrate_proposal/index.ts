@@ -5,6 +5,10 @@ import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
 import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import {
+  type ContactClient,
+  findFirstCompanyContact,
+} from "./companyContact.ts";
+import {
   buildCallLogsContext,
   buildEmailContext,
   buildEnrichmentContext,
@@ -33,7 +37,9 @@ import {
  * 4. Generate PDF (calls generate_quote_pdf logic inline)
  * 5. Post to Discord with Approve / Needs Edits links
  *
- * Auth: Accepts service_role key (from DB trigger) or user JWT.
+ * Auth: Accepts a server key (sb_secret, or legacy service_role until
+ * LEGACY_SUPABASE_KEYS_DISABLED is set), the cron secret from the DB trigger,
+ * or a user JWT. See _shared/serverKeys.ts.
  */
 
 interface DealPayload {
@@ -200,14 +206,10 @@ Deno.serve(async (req: Request) =>
 
       // Fallback: find first contact linked to the company
       if (!contact && company?.id) {
-        const { data } = await supabase
-          .from("contacts")
-          .select("*")
-          .eq("company_id", company.id)
-          .order("created_at", { ascending: true })
-          .limit(1)
-          .single();
-        contact = data;
+        contact = await findFirstCompanyContact(
+          supabase as unknown as ContactClient,
+          company.id,
+        );
       }
 
       // ================================================================

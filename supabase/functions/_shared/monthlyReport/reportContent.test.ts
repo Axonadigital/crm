@@ -145,9 +145,11 @@ describe("buildMonthlyReportPrompts", () => {
     expect(prompt).toContain("entreprenadmaskiner service");
     expect(prompt).toContain("Varumärke vs upptäckt");
     expect(systemPrompt).toContain("Nämn ALDRIG pris");
-    expect(systemPrompt).toContain("Börja sammanfattningen");
+    expect(systemPrompt).toContain("Led med det som faktiskt gick bra");
+    expect(systemPrompt).toContain("Hör av er");
+    expect(systemPrompt).toContain("decimalkomma");
     expect(systemPrompt).toContain("action_plan");
-    expect(prompt).toContain("börja med det positiva");
+    expect(prompt).toContain("led med det som gick bra");
     expect(prompt).toContain("mot förra månaden");
   });
 
@@ -396,7 +398,7 @@ describe("buildReportEmailHtml", () => {
     expect(html).toContain(
       `href="mailto:info%40axonadigital.se?subject=Genomg%C3%A5ng%20av%20synlighetsrapport"`,
     );
-    expect(html).toContain("Svara på detta mejl");
+    expect(html).toContain("Skriv gärna några rader");
   });
 
   it("CTA uses the booking URL as the primary link when provided", () => {
@@ -413,7 +415,7 @@ describe("buildReportEmailHtml", () => {
     expect(html).toContain("Boka 15 min genomgång");
     // Sekundär mailto-länk finns kvar även när en bokningslänk är satt.
     expect(html).toContain(`href="mailto:info%40axonadigital.se"`);
-    expect(html).toContain("Svara på detta mejl");
+    expect(html).toContain("Skriv gärna några rader");
   });
 
   it("escapes HTML in customer-controlled values", () => {

@@ -2,53 +2,48 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse, createJsonResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { MAX_HTML_CHARS } from "../_shared/emailDiscovery.ts";
 import {
-  bestEmailFromHtml,
-  contactPageUrls,
-  isThirdPartySite,
-} from "../_shared/emailDiscovery.ts";
+  clampBatchSize,
+  DEFAULT_DISCOVERY_BUDGET_MS,
+  type DiscoveryCompany,
+  type DiscoveryDeps,
+  type DiscoveryOutcome,
+  type DiscoveryQueueItem,
+  heartbeatStatusFor,
+  runDiscoveryBatch,
+  summarizeDiscovery,
+} from "../_shared/emailDiscoveryRunner.ts";
 
 /**
  * Mejlutvinnaren — hämtar företagets adress från deras egen hemsida.
  *
  * Bakgrund (2026-09-11): 122 företag i CRM:et hade en hemsida men ingen
- * e-postadress, och föll därför ur leadkretsen redan vid enrollment
- * (outcome 'skipped_no_contact'). Enda källan vi hade var Serpers söksnuttar,
- * som nästan aldrig innehåller en adress. En stickprovskontroll mot nio
- * riktiga sajter hittade adressen på startsidan i nio fall av nio.
+ * e-postadress och föll ur leadkretsen redan vid enrollment.
  *
- * Ordningen är medveten: startsidan först, kontaktsidan bara om startsidan
- * inte gav något. Det håller nere antalet anrop mot företagens servrar.
+ * 2026-12-15: ombyggd till kö + tick. Den gamla versionen tog 25–30 företag
+ * per anrop och dog på CPU-gränsen (HTTP 546) i varje körning. Nu tar varje
+ * anrop några få rader ur public.email_discovery_queue (claim med
+ * självläkning efter 15 min), slutar efter en tidsbudget långt under
+ * gränserna och lämnar tillbaka det som inte hanns med. Kön fylls av
+ * public.seed_email_discovery_queue() som cron-ticken kör före varje anrop.
+ * Logiken ligger i _shared/emailDiscoveryRunner.ts (testad med mockar).
  *
- * Vi skriver ALDRIG över en befintlig adress — funktionen fyller bara tomma
- * fält, så en adress en människa lagt in vinner alltid.
+ * Vi skriver ALDRIG över en befintlig adress.
  *
  * Auth: x-cron-secret (ingen användarkontext).
+ * Body: { batch_size?: 1–10, dry_run?: boolean }. Äldre { limit } läses som
+ * batch_size så ett gammalt cron-anrop inte kör en jättebatch.
  */
 
 const JOB_NAME = "discover-emails";
-/** Företag per körning. Två sidhämtningar styck ryms väl i budgeten. */
-const DEFAULT_BATCH = 25;
-const TIME_BUDGET_MS = 100_000;
-const FETCH_TIMEOUT_MS = 12_000;
-/** Ett företag vi misslyckats med provas inte igen på två veckor. */
-const RETRY_AFTER_DAYS = 14;
+const FETCH_TIMEOUT_MS = 8_000;
 /** Samma User-Agent som auto_scrape — en del sajter blockerar tomma. */
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 type Row = Record<string, unknown>;
-
-interface Counters {
-  considered: number;
-  found: number;
-  notFound: number;
-  thirdParty: number;
-  fetchFailed: number;
-  /** Loggrader som inte gick in — spärren mot återförsök är trasig om > 0. */
-  logFailed: number;
-}
 
 async function heartbeat(
   status: "ok" | "failed",
@@ -68,32 +63,24 @@ async function heartbeat(
 }
 
 /**
- * Loggar ett försök. Returnerar false om raden INTE gick in.
- *
- * Det spelar roll: återförsöksspärren bygger på de här raderna. Första
- * versionen console.error:ade bara, och när chk_enrichment_log_source
- * avvisade "email_discovery" föll allt tyst — jobbet såg ut att fungera
- * medan spärren var tom och samma sajter hämtades om och om igen. Nu
- * räknas misslyckandena och syns i körningens sammanfattning.
+ * Läser högst MAX_HTML_CHARS tecken. Resten av en flermegabytesida hämtas
+ * aldrig in i minnet — det är både CPU och minne vi sparar.
  */
-async function logAttempt(
-  companyId: number,
-  status: "success" | "failed",
-  data: Row,
-  errorMessage?: string,
-): Promise<boolean> {
-  const { error } = await supabaseAdmin.from("enrichment_log").insert({
-    company_id: companyId,
-    source: "email_discovery",
-    status,
-    enrichment_data: data,
-    error_message: errorMessage ?? null,
-  });
-  if (error) {
-    console.error("enrichment_log insert failed:", error.message);
-    return false;
+async function readCapped(response: Response): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (text.length < MAX_HTML_CHARS) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  return true;
+  return text.slice(0, MAX_HTML_CHARS);
 }
 
 /** Hämtar en sida. Returnerar null i stället för att kasta. */
@@ -104,67 +91,107 @@ async function fetchHtml(url: string): Promise<string | null> {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: { "User-Agent": USER_AGENT },
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {});
+      return null;
+    }
     const type = response.headers.get("content-type") ?? "";
-    if (type && !type.includes("html") && !type.includes("text")) return null;
-    return await response.text();
+    if (type && !type.includes("html") && !type.includes("text")) {
+      response.body?.cancel().catch(() => {});
+      return null;
+    }
+    return await readCapped(response);
   } catch {
     return null;
   }
 }
 
-function normalizeUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  try {
-    const url = new URL(withScheme);
-    // Spårningsparametrar (fbclid m.fl.) gör bara URL:en längre.
-    url.search = "";
-    url.hash = "";
-    return url.toString();
-  } catch {
-    return null;
-  }
-}
+function buildDeps(): DiscoveryDeps {
+  return {
+    async claim(batchSize) {
+      const { data, error } = await supabaseAdmin.rpc(
+        "claim_email_discovery_batch",
+        { p_batch_size: batchSize },
+      );
+      if (error) throw new Error(`claim misslyckades: ${error.message}`);
+      const rows = (data ?? []) as Row[];
+      if (rows.length === 0) return [];
 
-function hostOf(url: string): string | null {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return null;
-  }
-}
+      const ids = rows.map((r) => Number(r.company_id));
+      const { data: companies, error: companyError } = await supabaseAdmin
+        .from("companies")
+        .select("id, name, website, email")
+        .in("id", ids);
+      if (companyError) {
+        throw new Error(
+          `companies-frågan misslyckades: ${companyError.message}`,
+        );
+      }
+      const byId = new Map<number, DiscoveryCompany>();
+      for (const c of (companies ?? []) as Row[]) {
+        byId.set(Number(c.id), {
+          id: Number(c.id),
+          name: (c.name as string | null) ?? null,
+          website: (c.website as string | null) ?? null,
+          email: (c.email as string | null) ?? null,
+        });
+      }
+      return rows.map(
+        (r): DiscoveryQueueItem => ({
+          id: Number(r.id),
+          company_id: Number(r.company_id),
+          claimed_at: String(r.claimed_at),
+          company: byId.get(Number(r.company_id)) ?? null,
+        }),
+      );
+    },
 
-/** En hemsida → en adress, eller null. */
-async function discoverForCompany(
-  company: Row,
-): Promise<{ email: string | null; source: string; reason?: string }> {
-  const rawSite = String(company.website ?? "");
-  const site = normalizeUrl(rawSite);
-  if (!site) return { email: null, source: "none", reason: "ogiltig_url" };
+    fetchHtml,
 
-  if (isThirdPartySite(site)) {
-    return { email: null, source: "none", reason: "tredjepartssajt" };
-  }
+    async saveEmail(companyId, email) {
+      const { error } = await supabaseAdmin
+        .from("companies")
+        .update({ email })
+        .eq("id", companyId)
+        .or("email.is.null,email.eq.");
+      if (error) throw new Error(`update ${companyId}: ${error.message}`);
+      // Historik i samma logg som tidigare, så befintliga vyer fortsätter visa den.
+      await supabaseAdmin.from("enrichment_log").insert({
+        company_id: companyId,
+        source: "email_discovery",
+        status: "success",
+        enrichment_data: { email },
+      });
+    },
 
-  const domain = hostOf(site);
-  const html = await fetchHtml(site);
-  if (html === null) {
-    return { email: null, source: "none", reason: "hamtning_misslyckades" };
-  }
+    async complete(item: DiscoveryQueueItem, outcome: DiscoveryOutcome) {
+      const { error } = await supabaseAdmin.rpc(
+        "complete_email_discovery_item",
+        {
+          p_id: item.id,
+          p_status: outcome.status,
+          p_email: outcome.email,
+          p_found_on: outcome.foundOn,
+          p_reason: outcome.reason,
+          p_claimed_at: item.claimed_at,
+        },
+      );
+      if (error) throw new Error(error.message);
+    },
 
-  const fromHome = bestEmailFromHtml(html, domain);
-  if (fromHome) return { email: fromHome, source: site };
+    async release(item: DiscoveryQueueItem) {
+      const { error } = await supabaseAdmin.rpc(
+        "release_email_discovery_item",
+        {
+          p_id: item.id,
+          p_claimed_at: item.claimed_at,
+        },
+      );
+      if (error) throw new Error(error.message);
+    },
 
-  for (const page of contactPageUrls(html, site)) {
-    const sub = await fetchHtml(page);
-    if (sub === null) continue;
-    const found = bestEmailFromHtml(sub, domain);
-    if (found) return { email: found, source: page };
-  }
-
-  return { email: null, source: "none", reason: "ingen_adress_pa_sajten" };
+    now: () => Date.now(),
+  };
 }
 
 Deno.serve(async (req: Request) =>
@@ -181,124 +208,39 @@ Deno.serve(async (req: Request) =>
     }
 
     const startedAt = new Date().toISOString();
-    const deadline = Date.now() + TIME_BUDGET_MS;
-    const body = (await req.clone().json().catch(() => null)) as Row | null;
-    const limit =
-      body && typeof body.limit === "number" && body.limit > 0
-        ? Math.min(body.limit, 100)
-        : DEFAULT_BATCH;
+    const body = (await req
+      .clone()
+      .json()
+      .catch(() => null)) as Row | null;
+    const batchSize = clampBatchSize(body?.batch_size ?? body?.limit);
     const dryRun = body?.dry_run === true;
 
-    const counters: Counters = {
-      considered: 0,
-      found: 0,
-      notFound: 0,
-      thirdParty: 0,
-      fetchFailed: 0,
-      logFailed: 0,
-    };
-    const examples: Row[] = [];
-
     try {
-      // Företag vi nyligen misslyckats med hoppas över, annars mal jobbet
-      // samma hopplösa sajter varje körning.
-      const since = new Date(
-        Date.now() - RETRY_AFTER_DAYS * 86_400_000,
-      ).toISOString();
-      const { data: recent } = await supabaseAdmin
-        .from("enrichment_log")
-        .select("company_id")
-        .eq("source", "email_discovery")
-        .gte("created_at", since);
-      const skip = new Set(
-        (recent ?? []).map((r) => Number((r as Row).company_id)),
-      );
-
-      const { data: companies, error } = await supabaseAdmin
-        .from("companies")
-        .select("id, name, website, email")
-        .or("email.is.null,email.eq.")
-        .not("website", "is", null)
-        .neq("website", "")
-        .order("id", { ascending: true })
-        .limit(limit + skip.size);
-      if (error) throw new Error(`companies-frågan misslyckades: ${error.message}`);
-
-      for (const company of (companies ?? []) as Row[]) {
-        if (Date.now() > deadline) break;
-        if (counters.considered >= limit) break;
-        if (skip.has(Number(company.id))) continue;
-        counters.considered += 1;
-
-        const result = await discoverForCompany(company);
-        const companyId = Number(company.id);
-
-        if (result.email) {
-          counters.found += 1;
-          if (!dryRun) {
-            // Fyll bara tomt fält — en människas adress vinner alltid.
-            const { error: updateError } = await supabaseAdmin
-              .from("companies")
-              .update({ email: result.email })
-              .eq("id", companyId)
-              .or("email.is.null,email.eq.");
-            if (updateError) {
-              console.error(`update ${companyId}:`, updateError.message);
-            }
-            const logged = await logAttempt(companyId, "success", {
-              email: result.email,
-              found_on: result.source,
-            });
-            if (!logged) counters.logFailed += 1;
-          }
-          if (examples.length < 15) {
-            examples.push({
-              company: company.name,
-              email: result.email,
-              found_on: result.source,
-            });
-          }
-          continue;
-        }
-
-        if (result.reason === "tredjepartssajt") counters.thirdParty += 1;
-        else if (result.reason === "hamtning_misslyckades") counters.fetchFailed += 1;
-        else counters.notFound += 1;
-
-        if (!dryRun) {
-          const logged = await logAttempt(
-            companyId,
-            "failed",
-            { website: company.website },
-            result.reason,
-          );
-          if (!logged) counters.logFailed += 1;
-        }
+      const result = await runDiscoveryBatch(buildDeps(), {
+        batchSize,
+        budgetMs: DEFAULT_DISCOVERY_BUDGET_MS,
+        dryRun,
+      });
+      const summary = summarizeDiscovery(result, dryRun);
+      const status = heartbeatStatusFor(result);
+      // Tom kö = inget hände; ingen heartbeat-spam var 10:e minut.
+      if (result.claimed > 0 || status === "failed") {
+        const { items: _items, ...counts } = result;
+        await heartbeat(status, startedAt, summary, {
+          ...counts,
+          batch_size: batchSize,
+          dry_run: dryRun,
+        });
       }
-
-      const summary =
-        `${counters.found} adresser hittade av ${counters.considered} granskade ` +
-        `(${counters.notFound} utan adress, ${counters.thirdParty} tredjepartssajt, ` +
-        `${counters.fetchFailed} gick inte att hämta)` +
-        (counters.logFailed > 0
-          ? ` — VARNING: ${counters.logFailed} loggrader gick inte in, återförsöksspärren fungerar inte`
-          : "");
-      await heartbeat(
-        counters.logFailed > 0 ? "failed" : "ok",
-        startedAt,
-        summary,
-        { ...counters, dry_run: dryRun },
-      );
       return createJsonResponse({
-        success: true,
+        success: status === "ok",
         dry_run: dryRun,
-        ...counters,
         summary,
-        examples,
+        ...result,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await heartbeat("failed", startedAt, message, counters);
+      await heartbeat("failed", startedAt, message, { batch_size: batchSize });
       return createErrorResponse(500, message);
     }
   }),

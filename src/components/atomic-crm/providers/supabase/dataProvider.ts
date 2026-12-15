@@ -1319,9 +1319,45 @@ const dataProviderWithCustomMethods = {
       },
     );
     if (error || !data) {
-      throw new Error(error?.message || "Failed to import Google Sheet leads");
+      // Visa funktionens eget meddelande (t.ex. att hemligheten saknas eller
+      // att Google nekade), inte bara "non-2xx status code".
+      throw new Error(
+        (await extractFunctionError(error)) ??
+          error?.message ??
+          "Failed to import Google Sheet leads",
+      );
     }
     return data;
+  },
+  /**
+   * Kontrollerar Google-kopplingen (nyckel + delning) utan att ändra något.
+   * Skriver en statusrad som driftvakten och statusraden i appen läser.
+   */
+  async checkGoogleIntegration(
+    kind: "calendar" | "sheets",
+  ): Promise<{ ok: boolean; message: string }> {
+    const fn =
+      kind === "calendar" ? "calendar_sync" : "import_google_sheet_leads";
+    const { data, error } = await supabase.functions.invoke(fn, {
+      method: "POST",
+      body: { action: "health_check" },
+    });
+    if (error || !data) {
+      return {
+        ok: false,
+        message:
+          (await extractFunctionError(error)) ??
+          error?.message ??
+          "Kontrollen misslyckades",
+      };
+    }
+    if (kind === "calendar") {
+      const sync = data.sync as { status?: string; message?: string } | null;
+      return sync?.status === "synced"
+        ? { ok: true, message: `Kalendern nås (${data.calendar ?? "ok"})` }
+        : { ok: false, message: sync?.message ?? "Kontrollen misslyckades" };
+    }
+    return { ok: Boolean(data.ok), message: String(data.message ?? "") };
   },
   async retryLeadImportEnrichment(runId: Identifier) {
     const { data, error } = await supabase.functions.invoke(
@@ -1335,7 +1371,11 @@ const dataProviderWithCustomMethods = {
       },
     );
     if (error || !data) {
-      throw new Error(error?.message || "Failed to retry import enrichment");
+      throw new Error(
+        (await extractFunctionError(error)) ??
+          error?.message ??
+          "Failed to retry import enrichment",
+      );
     }
     return data;
   },

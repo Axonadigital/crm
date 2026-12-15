@@ -130,7 +130,7 @@ function strongestSignal(viewModel: ReportViewModel): string {
   if (m.position.deltaAbsolute != null && m.position.deltaAbsolute < 0) {
     candidates.push({
       value: Math.abs(m.position.deltaAbsolute) * 10,
-      text: `Snittpositionen förbättrades ${Math.abs(m.position.deltaAbsolute).toFixed(1)} steg.`,
+      text: `Snittpositionen förbättrades ${Math.abs(m.position.deltaAbsolute).toFixed(1).replace(".", ",")} steg.`,
     });
   }
   if (m.lcp_ms.current != null && m.lcp_ms.current <= 2500) {
@@ -161,7 +161,7 @@ function improvementFocus(
   if (m.lcp_ms.current != null && m.lcp_ms.current > 2500) {
     // Dölj det råa sekundtalet när policyn säger så (Axona-ägd siffra).
     return presentation.showLcp
-      ? `Laddtiden är ${(m.lcp_ms.current / 1000).toFixed(1)} sekunder, vilket gör prestanda till den tydligaste möjligheten.`
+      ? `Laddtiden är ${(m.lcp_ms.current / 1000).toFixed(1).replace(".", ",")} sekunder, vilket gör prestanda till den tydligaste möjligheten.`
       : "Sidans laddtid är nästa tydliga möjlighet att stärka resultatet.";
   }
   if (viewModel.primaryRecommendation) {
@@ -197,7 +197,7 @@ function actionItemFromRecommendation(
     what_we_see: r.title,
     what_it_means: r.description,
     how_we_help: `Med ${r.service} arbetar vi praktiskt med just det här och gör förbättringen mätbar över tid.`,
-    next_step: "Hör av er så lägger vi en konkret plan för nästa steg.",
+    next_step: "Vill ni att vi tar fram en konkret plan för det här?",
   };
 }
 
@@ -224,7 +224,7 @@ function actionItemFromSelectedService(
     what_we_see: aiContent.recommended_action,
     what_it_means: aiContent.upsell_pitch,
     how_we_help: `Med ${aiContent.recommended_service} arbetar vi praktiskt med nästa prioriterade förbättring och gör den mätbar över tid.`,
-    next_step: "Hör av er så lägger vi en konkret plan för nästa steg.",
+    next_step: "Vill ni att vi tar fram en konkret plan för det här?",
   };
 }
 
@@ -843,7 +843,7 @@ export async function buildReportPdf(input: {
       pill:
         m.position.deltaAbsolute != null
           ? {
-              text: `${m.position.deltaAbsolute < 0 ? "-" : "+"}${Math.abs(m.position.deltaAbsolute).toFixed(1)}`,
+              text: `${m.position.deltaAbsolute < 0 ? "-" : "+"}${Math.abs(m.position.deltaAbsolute).toFixed(1).replace(".", ",")}`,
               tone: m.position.deltaAbsolute < 0 ? "good" : "bad",
             }
           : undefined,
@@ -911,7 +911,7 @@ export async function buildReportPdf(input: {
         m.position.deltaAbsolute != null
           ? {
               kind: "pill",
-              text: `${m.position.deltaAbsolute < 0 ? "förbättring" : "försämring"} ${Math.abs(m.position.deltaAbsolute).toFixed(1)}`,
+              text: `${m.position.deltaAbsolute < 0 ? "förbättring" : "försämring"} ${Math.abs(m.position.deltaAbsolute).toFixed(1).replace(".", ",")}`,
               tone: m.position.deltaAbsolute < 0 ? "good" : "bad",
             }
           : undefined,
@@ -955,7 +955,7 @@ export async function buildReportPdf(input: {
     topQueries.slice(0, 5).forEach((q) =>
       metricRow(q.query, `${q.clicks.toLocaleString("sv-SE")} klick`, {
         kind: "note",
-        text: `position ${q.position.toFixed(1)}`,
+        text: `position ${q.position.toFixed(1).replace(".", ",")}`,
       }),
     );
   }
@@ -970,18 +970,26 @@ export async function buildReportPdf(input: {
     y -= 8;
     heading("Sökordsrörelser", 13);
     keywordMovers.improved.forEach((mover) =>
-      metricRow(mover.query, `→ pos ${mover.current.toFixed(1)}`, {
-        kind: "pill",
-        text: `förbättring ${Math.abs(mover.delta).toFixed(1)}`,
-        tone: "good",
-      }),
+      metricRow(
+        mover.query,
+        `→ pos ${mover.current.toFixed(1).replace(".", ",")}`,
+        {
+          kind: "pill",
+          text: `förbättring ${Math.abs(mover.delta).toFixed(1).replace(".", ",")}`,
+          tone: "good",
+        },
+      ),
     );
     keywordMovers.declined.forEach((mover) =>
-      metricRow(mover.query, `→ pos ${mover.current.toFixed(1)}`, {
-        kind: "pill",
-        text: `försämring ${Math.abs(mover.delta).toFixed(1)}`,
-        tone: "bad",
-      }),
+      metricRow(
+        mover.query,
+        `→ pos ${mover.current.toFixed(1).replace(".", ",")}`,
+        {
+          kind: "pill",
+          text: `försämring ${Math.abs(mover.delta).toFixed(1).replace(".", ",")}`,
+          tone: "bad",
+        },
+      ),
     );
   }
 
@@ -995,7 +1003,7 @@ export async function buildReportPdf(input: {
     keywordOpportunities.forEach((k) =>
       metricRow(k.query, `${k.impressions.toLocaleString("sv-SE")} visningar`, {
         kind: "note",
-        text: `position ${k.position.toFixed(1)}`,
+        text: `position ${k.position.toFixed(1).replace(".", ",")}`,
       }),
     );
   }
@@ -1072,7 +1080,9 @@ export async function buildReportPdf(input: {
     const realLcp = m.field_lcp_ms.current;
     metricRow(
       "Verklig laddtid (LCP)",
-      realLcp == null ? "Fältdata saknas" : `${(realLcp / 1000).toFixed(1)} s`,
+      realLcp == null
+        ? "Fältdata saknas"
+        : `${(realLcp / 1000).toFixed(1).replace(".", ",")} s`,
       {
         kind: "note",
         text: realLcp == null ? "Lighthouse visas separat" : "mål: under 2,5 s",
@@ -1089,7 +1099,7 @@ export async function buildReportPdf(input: {
       "Layoutstabilitet (CLS)",
       m.field_cls.current == null
         ? "Fältdata saknas"
-        : m.field_cls.current.toFixed(2),
+        : m.field_cls.current.toFixed(2).replace(".", ","),
       { kind: "note", text: "mål: under 0,10" },
     );
     if (pres.showPerformanceScore) {

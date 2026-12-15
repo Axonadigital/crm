@@ -623,6 +623,12 @@ export const createDataProvider = ({
         message: "Demo mode: Google Sheet import is not available",
       };
     },
+    checkGoogleIntegration: async () => {
+      return {
+        ok: false,
+        message: "Demo mode: Google-kopplingen kan inte testas",
+      };
+    },
     retryLeadImportEnrichment: async () => {
       return {
         message: "Demo mode: import enrichment retry is not available",

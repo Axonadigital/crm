@@ -7,8 +7,16 @@
  * inte naket tal, exakt en åtgärd, inga tekniska termer, inga priser.
  */
 
+import { sanitizeFindingsForPrompt } from "./promptFindings.ts";
+import {
+  describeBannedPhrasesForPrompt,
+  formatSv,
+  LENGTH_LIMITS,
+} from "./reportStyleRules.ts";
 import type {
+  MetricTrend,
   PresentationPolicy,
+  ReportAiContent,
   ReportFinding,
   ReportMetrics,
   ReportTone,
@@ -43,7 +51,16 @@ export type BuildReportPromptInput = {
    * inte en extern period). Default "förra månaden" om utelämnad.
    */
   comparisonLabel?: string;
+  /**
+   * Förra månadens kundtext för samma kund. Används för att AI:n inte ska
+   * upprepa samma formuleringar och samma pitch månad efter månad (29 av 32
+   * november-utkast hade samma huvudrekommendation som oktober).
+   */
+  previousContent?: ReportAiContent | null;
 };
+
+/** Under detta blir procent brus — ge AI:n absoluta tal i stället. */
+const SMALL_BASE = 20;
 
 function fmtNum(value: number | null): string {
   if (value == null) return "–";
@@ -57,6 +74,20 @@ function fmtDelta(deltaPct: number | null, comparisonLabel: string): string {
   return rounded > 0
     ? `(+${rounded}% mot ${comparisonLabel})`
     : `(${rounded}% mot ${comparisonLabel})`;
+}
+
+/** Trend för räknbara mått: procent, eller "från X till Y" när basen är liten. */
+function fmtCountTrend(trend: MetricTrend, comparisonLabel: string): string {
+  if (
+    trend.previous != null &&
+    trend.previous < SMALL_BASE &&
+    trend.current != null
+  ) {
+    if (trend.previous === trend.current)
+      return `(oförändrat mot ${comparisonLabel})`;
+    return `(från ${fmtNum(trend.previous)} till ${fmtNum(trend.current)} mot ${comparisonLabel} — litet tal, skriv INTE procent)`;
+  }
+  return fmtDelta(trend.deltaPct, comparisonLabel);
 }
 
 function fmtPct(value: number | null | undefined): string {
@@ -114,7 +145,7 @@ function buildKeywordMovementBlock(metrics: ReportMetrics): string {
     return "";
   }
   const fmtMover = (m: { query: string; previous: number; current: number }) =>
-    `${m.query} (${m.previous.toFixed(1)} → ${m.current.toFixed(1)})`;
+    `${m.query} (${formatSv(m.previous)} → ${formatSv(m.current)})`;
   const lines: string[] = [];
   if (movers.improved.length > 0) {
     lines.push(
@@ -135,7 +166,7 @@ function buildKeywordOpportunitiesBlock(metrics: ReportMetrics): string {
   if (opportunities.length === 0) return "";
   const lines = opportunities.map(
     (k) =>
-      `${k.query} (${k.impressions} visningar, position ${k.position.toFixed(1)})`,
+      `${k.query} (${k.impressions} visningar, position ${formatSv(k.position)})`,
   );
   return `\nSökord med visningar men utanför topp 3 — konkreta exempel att nämna som vad vi bör optimera för:\n- ${lines.join("; ")}`;
 }
@@ -194,12 +225,12 @@ function buildMetricsBlock(
     // ska AI:n inte ens kunna nämna det negativa talet.
     if (pres.showClicks) {
       lines.push(
-        `- Klick från Google: ${fmtNum(metrics.clicks.current)} ${fmtDelta(metrics.clicks.deltaPct, comparisonLabel)}`,
+        `- Klick från Google: ${fmtNum(metrics.clicks.current)} ${fmtCountTrend(metrics.clicks, comparisonLabel)}`,
       );
     }
     if (pres.showImpressions) {
       lines.push(
-        `- Visningar i Google: ${fmtNum(metrics.impressions.current)} ${fmtDelta(metrics.impressions.deltaPct, comparisonLabel)}`,
+        `- Visningar i Google: ${fmtNum(metrics.impressions.current)} ${fmtCountTrend(metrics.impressions, comparisonLabel)}`,
       );
     }
     if (pres.showPositionAbsolute && metrics.position.current != null) {
@@ -209,10 +240,10 @@ function buildMetricsBlock(
           : metrics.position.deltaAbsolute === 0
             ? "(oförändrat)"
             : metrics.position.deltaAbsolute < 0
-              ? `(förbättrats ${Math.abs(metrics.position.deltaAbsolute).toFixed(1)} platser — lägre är bättre)`
-              : `(försämrats ${metrics.position.deltaAbsolute.toFixed(1)} platser)`;
+              ? `(förbättrats ${formatSv(Math.abs(metrics.position.deltaAbsolute))} platser — lägre är bättre)`
+              : `(försämrats ${formatSv(metrics.position.deltaAbsolute)} platser)`;
       lines.push(
-        `- Snittposition i Google: ${metrics.position.current.toFixed(1)} ${posDelta}`,
+        `- Snittposition i Google: ${formatSv(metrics.position.current)} ${posDelta}`,
       );
     } else if (
       pres.showPositionTrend &&
@@ -221,7 +252,7 @@ function buildMetricsBlock(
     ) {
       // Lyft den positiva trenden men ge INTE det exakta (svaga) positionstalet.
       lines.push(
-        `- Snittposition: förbättrades ${Math.abs(metrics.position.deltaAbsolute).toFixed(1)} platser (lägre är bättre) — nämn som positiv trend, ange INTE det exakta positionstalet.`,
+        `- Snittposition: förbättrades ${formatSv(Math.abs(metrics.position.deltaAbsolute))} platser (lägre är bättre) — nämn som positiv trend, ange INTE det exakta positionstalet.`,
       );
     }
     const queries = pres.filterZeroClickQueries
@@ -251,13 +282,13 @@ function buildMetricsBlock(
   if (metrics.lcp_ms.current != null) {
     lines.push(
       pres.showLcp
-        ? `- Laddtid (sekunder): ${(metrics.lcp_ms.current / 1000).toFixed(1)} (bör vara under 2,5)`
+        ? `- Laddtid (sekunder): ${formatSv(metrics.lcp_ms.current / 1000)} (bör vara under 2,5)`
         : "- Laddtid: utvecklingsmöjlighet — nämn som framåtblickande möjlighet kopplad till Prestandaoptimering. Ange ALDRIG exakt sekundtal.",
     );
   }
   if (metrics.reviews_count.current != null) {
     lines.push(
-      `- Antal Google-recensioner: ${fmtNum(metrics.reviews_count.current)}`,
+      `- Google-profil: FINNS, med ${fmtNum(metrics.reviews_count.current)} recensioner ${fmtCountTrend(metrics.reviews_count, comparisonLabel)}. Skriv aldrig att profilen saknas eller ska "etableras".`,
     );
   }
   return lines.join("\n");
@@ -272,50 +303,62 @@ const TONE_GUIDANCE: Record<ReportTone, string> = {
     "TON: Trygg och framåtblickande. Underlaget är tunt på tydliga vinster — undvik att dröja vid svaga tal, lyft det stabila/positiva som finns och fokusera på vägen framåt. Måla ALDRIG upp månaden som ett misslyckande.",
 };
 
-const SYSTEM_PROMPT = `Du skriver ett kort, månatligt statusmail från webbyrån Axona Digital till en kund om hur kundens hemsida presterar.
+const SYSTEM_PROMPT = `Du skriver ett kort månadsmejl från webbyrån Axona Digital i Östersund till en kund om hur kundens hemsida gick förra månaden. Det ska låta som att Rasmus eller Isak skrivit det själva: avslappnat, personligt och konkret. Inte som en säljrapport och inte som AI.
 
-Ton och regler (följ exakt):
-- Skriv på svenska, varmt och konkret, som en hjälpsam rådgivare — aldrig säljig eller teknisk jargong.
-- Börja sammanfattningen med det som fungerade bäst eller var mest stabilt. Om allt saknar jämförelse: börja med vad rapporten visar tydligt.
-- Efter det positiva: nämn högst en förbättringsmöjlighet och koppla den till den föreslagna tjänsten.
-- Förklara siffror i klartext. Använd ALDRIG förkortningar som CTR, LCP, CWV, SERP.
-- Lyft trend, inte naket tal ("300 klick, +18%" — inte bara "300 klick").
-- Om snittposition nämns: förklara EN gång att lägre tal är bättre.
-- Föreslå EXAKT EN konkret åtgärd, kopplad till den föreslagna tjänsten. Nämn ALDRIG pris.
-- Var ärlig: om en siffra gått ner, formulera det sakligt och lösningsorienterat.
-- Om en svag siffra nämns: förklara varför den går att förbättra genom tjänsten, inte som ett löst problem.
-- Led ALLTID med det positiva. Nämn svagheter bara som framåtblickande möjligheter kopplade till den föreslagna tjänsten — aldrig som ett konstaterat misslyckande.
-- Axona har byggt kundens sajt. Presentera ALDRIG en siffra Axona ansvarar för (laddtid, prestandapoäng, teknisk grund) som dålig, och skriv ALDRIG ut ett exakt svagt sådant tal (t.ex. "45 av 100" eller "6,1 sekunder"). Står det "utvecklingsmöjlighet" i underlaget: behåll det sifferlöst och framåtblickande.
-- Hitta ALDRIG på siffror, trender eller status. Använd enbart det som faktiskt står i månadens underlag nedan — allt du skriver måste vara sant.
-- Inga emojis i texten (mailmallen lägger till sina egna ikoner).
-- Ordval: undvik "saknar", "missar", "problem", "brist", "måste". Använd
-  istället "nästa steg", "nästa möjlighet", "komplettera", "stärka", "bygga
-  vidare" — rapporten ska sälja nästa nivå, inte lista brister.
+Fakta (viktigast — ett enda fel gör att rapporten stoppas):
+- Använd BARA tal som står i underlaget nedan, och skriv dem exakt som där. Räkna inte ut nya procentsatser, summor eller jämförelser.
+- Svenska siffror: decimalkomma (2,8 — aldrig 2.8) och mellanslag som tusentalsavgränsare.
+- Står det "litet tal, skriv INTE procent": skriv "från 2 till 5 klick", inte "+150 %" eller "fördubblades".
+- Säg bara att något ökat/förbättrats om underlaget visar det. Snittposition: lägre tal är bättre. Nämn inte positionsförändringar under 1 plats.
+- Är ett mått inte med i underlaget (t.ex. förfrågningar, samtal, klick): nämn det inte alls. Skriv aldrig "0" eller "inga" om något som inte mätts.
+- Står det "FINNS" om Google-profilen: skriv aldrig att den saknas, ska etableras eller kompletteras.
+- Axona har byggt sajten. Skriv aldrig ut en svag siffra Axona ansvarar för (laddtid, prestandapoäng, snittposition som inte står i underlaget). Står det "utvecklingsmöjlighet": håll det sifferlöst och framåtblickande.
+- Nämn bara månaderna i perioden, jämförelsemånaden och nästa månad.
+
+Ton:
+- Led med det som faktiskt gick bra, i en mening med en siffra. Sedan högst EN möjlighet.
+- Korta meningar. Inga utfyllnadsord, inga superlativ, inga emojis, inga förkortningar (CTR, LCP, SERP, H1).
+- Undvik orden saknar, missar, problem, brist, måste. Säg "nästa steg", "kan bli", "stärka".
+- Nämn ALDRIG pris och lova aldrig resultat.
+- Förbjudna formuleringar (grinden stoppar rapporten om de finns med):
+${describeBannedPhrasesForPrompt()}
+- Varje "next_step" är en egen, vänlig ja/nej-fråga som slutar med frågetecken, t.ex. "Vill ni att vi tittar på det i december?" eller "Ska vi skicka ett förslag ni kan titta på?". Aldrig en instruktion som "Hör av er" eller "Kontakta oss". Börja inte två frågor med samma ord.
+- Upprepa inte samma formulering i olika fält. Står förra månadens text i underlaget: skriv med andra ord och lyft det som är nytt.
+
+Längd (hårda gränser):
+- greeting: högst ${LENGTH_LIMITS.greeting} tecken. Använd kontaktpersonens förnamn om det finns ("Hej Anna,"), annars "Hej,".
+- summary: två meningar, högst ${LENGTH_LIMITS.summary} tecken.
+- recommended_action: en mening, högst ${LENGTH_LIMITS.recommended_action} tecken.
+- upsell_pitch: en till två meningar, högst ${LENGTH_LIMITS.upsell_pitch} tecken — varför just den här tjänsten hjälper just den här kunden nu.
+- Varje fält i action_plan: en mening, högst ${LENGTH_LIMITS.actionField} tecken.
 
 Åtgärdsplanen (action_plan):
-- Skapa EXAKT en post per prioritering som listas under "Prioriteringar", med SAMMA "key".
-- Listas inga prioriteringar: skapa då EN post med key "fortsatt_forbattring" om fortsatt, lätt förbättring.
-- Varje post är kundvänd och konkret. Knyt "what_we_see" till en faktisk siffra ur månadens data när det går.
-- "how_we_help" ska namnge Axona-tjänsten (fältet "Tjänst" för prioriteringen) och beskriva insatsen konkret.
-- "next_step" är en tydlig, lågtröskel-inbjudan (t.ex. "Hör av er så sätter vi en plan"). ALDRIG pris.
-- Håll varje fält till 1–2 meningar.
+- EXAKT en post per rad under "Prioriteringar", med SAMMA "key". Listas inga: en post med key "fortsatt_forbattring".
+- "what_we_see": en konkret iakttagelse med en siffra eller ett sökord ur underlaget när det går (inte en dold siffra).
+- "what_it_means": vad det betyder för kundens affär, i vardagsspråk.
+- "how_we_help": namnge Axona-tjänsten och vad vi faktiskt gör.
+- "next_step": vänlig fråga enligt ovan.
 
 Svara ENDAST med ett JSON-objekt med exakt dessa fält (inga andra, ingen markdown runt):
 {
-  "greeting": "Hälsningsfras, t.ex. 'Hej Anna,' (om namn saknas: 'Hej,')",
-  "summary": "1–2 meningar: först vad som gick bra/stabilt, sedan den viktigaste förbättringsmöjligheten.",
-  "recommended_action": "Exakt en rekommenderad åtgärd, formulerad som ett konkret erbjudande kopplat till den föreslagna tjänsten.",
-  "upsell_pitch": "1–2 meningar som motiverar varför just den tjänsten hjälper kunden nu. Inget pris.",
+  "greeting": "Hej Anna,",
+  "summary": "...",
+  "recommended_action": "...",
+  "upsell_pitch": "...",
   "action_plan": [
-    {
-      "key": "samma key som prioriteringen",
-      "what_we_see": "Vad vi ser, gärna med siffran.",
-      "what_it_means": "Vad det betyder för affären, i klartext.",
-      "how_we_help": "Så löser vi det — konkret insats, namnge tjänsten.",
-      "next_step": "Nästa steg — tydlig inbjudan, inget pris."
-    }
+    { "key": "samma key som prioriteringen", "what_we_see": "...", "what_it_means": "...", "how_we_help": "...", "next_step": "...?" }
   ]
 }`;
+
+function buildPreviousMonthBlock(
+  previous: ReportAiContent | null | undefined,
+): string {
+  if (!previous?.summary) return "";
+  const service = previous.recommended_service
+    ? `\n- Förra månadens huvudrekommendation: ${previous.recommended_service}. Föreslås samma igen: skriv kort varför den fortfarande är aktuell, med nya ord.`
+    : "";
+  return `\nFörra månadens text (upprepa INTE formuleringarna):\n- Sammanfattning: "${previous.summary.slice(0, 400)}"${service}`;
+}
 
 export function buildMonthlyReportPrompts(input: BuildReportPromptInput): {
   prompt: string;
@@ -339,9 +382,10 @@ export function buildMonthlyReportPrompts(input: BuildReportPromptInput): {
       : "";
 
   const priorities = orderRecommendationsForService(
-    input.recommendations,
+    sanitizeFindingsForPrompt(input.recommendations, input.presentation),
     input.upsell,
   ).slice(0, 3);
+  const previousBlock = buildPreviousMonthBlock(input.previousContent);
   const prioritiesBlock = priorities.length
     ? `Prioriteringar (skapa en action_plan-post per rad, samma key):\n${priorities
         .map(
@@ -367,8 +411,9 @@ ${keywordMovementBlock}
 ${keywordOpportunitiesBlock}
 
 ${prioritiesBlock}
+${previousBlock}
 
-Skriv mailinnehållet enligt systeminstruktionen. Kom ihåg: börja med det positiva, trend inte naket tal, exakt en åtgärd i texten, en action_plan-post per prioritering med samma key, inga priser, inga tekniska förkortningar, och aldrig ett exakt svagt Axona-ägt tal.`;
+Skriv mejlinnehållet enligt systeminstruktionen. Kom ihåg: bara tal ur underlaget med decimalkomma, led med det som gick bra, högst en möjlighet, en action_plan-post per prioritering med samma key, varje nästa steg är en vänlig fråga, inga priser, inga förbjudna formuleringar.`;
 
   return { prompt, systemPrompt: SYSTEM_PROMPT };
 }

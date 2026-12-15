@@ -53,7 +53,89 @@ const LOW_VALUE_ROLES = new Set([
   "rekrytering", "press", "gdpr", "dataskydd", "abuse", "postmaster",
 ]);
 
-const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+/**
+ * Övre gräns för hur mycket HTML vi tolkar per sida. Adressen står nästan
+ * alltid i sidhuvud, sidfot eller JSON-LD; en sida på flera megabyte är
+ * nästan alltid inbäddade bilder (base64) eller JS-paket.
+ */
+export const MAX_HTML_CHARS = 400_000;
+
+/** RFC 5321: lokaldelen max 64 tecken, domänen max 253. */
+const MAX_LOCAL = 64;
+const MAX_DOMAIN = 253;
+
+const isLocalChar = (code: number): boolean =>
+  (code >= 97 && code <= 122) || // a-z
+  (code >= 65 && code <= 90) || // A-Z
+  (code >= 48 && code <= 57) || // 0-9
+  code === 46 ||
+  code === 95 ||
+  code === 37 ||
+  code === 43 ||
+  code === 45; // . _ % + -
+
+const isDomainChar = (code: number): boolean =>
+  (code >= 97 && code <= 122) ||
+  (code >= 65 && code <= 90) ||
+  (code >= 48 && code <= 57) ||
+  code === 46 ||
+  code === 45; // . -
+
+/**
+ * Adresser i fri text, i LINJÄR tid.
+ *
+ * Varför inte en vanlig regex: /[a-z0-9._%+-]+@.../g provar varje startposition
+ * i en lång följd bokstäver/siffror utan "@" och läser till slutet av följden
+ * varje gång — kvadratisk tid. En startsida med en inbäddad base64-bild på
+ * några hundra kB räcker för att bränna hela CPU-budgeten i en edge-funktion
+ * (discover_emails dog på "CPU Time exceeded" i 12 av 12 körningar dec 2026).
+ * Här letar vi i stället upp varje "@" och läser en begränsad bit åt båda håll.
+ */
+export function scanEmails(text: string): string[] {
+  const out: string[] = [];
+  let at = text.indexOf("@");
+  while (at !== -1) {
+    let start = at;
+    while (
+      start > 0 &&
+      at - start < MAX_LOCAL &&
+      isLocalChar(text.charCodeAt(start - 1))
+    ) {
+      start -= 1;
+    }
+    let end = at + 1;
+    while (
+      end < text.length &&
+      end - at - 1 < MAX_DOMAIN &&
+      isDomainChar(text.charCodeAt(end))
+    ) {
+      end += 1;
+    }
+    if (start < at && end > at + 1) {
+      // Avslutande punkt/bindestreck hör till meningen, inte adressen.
+      let domainEnd = end;
+      while (domainEnd > at + 1) {
+        const last = text.charCodeAt(domainEnd - 1);
+        if (last !== 46 && last !== 45) break;
+        domainEnd -= 1;
+      }
+      const candidate = text.slice(start, domainEnd);
+      if (/^[^@]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(candidate))
+        out.push(candidate);
+    }
+    at = text.indexOf("@", at + 1);
+  }
+  return out;
+}
+
+/** decodeURIComponent kastar på trasig procentkodning ("%E0%A4%A"). */
+function safeDecodeUri(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 /** "www.Foo.se" → "foo.se". */
 function bareDomain(raw: string | null | undefined): string | null {
@@ -106,7 +188,9 @@ export function isUsableEmail(raw: string): boolean {
  * JSON-LD och Cloudflare-skyddade adresser. Gemener, utan dubbletter,
  * i den ordning de står på sidan.
  */
-export function extractEmailCandidates(html: string): string[] {
+export function extractEmailCandidates(rawHtml: string): string[] {
+  const html =
+    rawHtml.length > MAX_HTML_CHARS ? rawHtml.slice(0, MAX_HTML_CHARS) : rawHtml;
   const found: string[] = [];
   const seen = new Set<string>();
   const add = (value: string) => {
@@ -130,10 +214,10 @@ export function extractEmailCandidates(html: string): string[] {
 
   // mailto: först — de är alltid riktiga adresser.
   for (const match of decoded.matchAll(/mailto:([^"'?>\s]+)/gi)) {
-    add(decodeURIComponent(match[1]));
+    add(safeDecodeUri(match[1]));
   }
 
-  for (const match of decoded.matchAll(EMAIL_RE)) add(match[0]);
+  for (const email of scanEmails(decoded)) add(email);
 
   return found;
 }
@@ -242,7 +326,9 @@ export function contactPageUrls(html: string, baseUrl: string): string[] {
 
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const match of html.matchAll(/href\s*=\s*["']([^"']+)["']/gi)) {
+  const capped =
+    html.length > MAX_HTML_CHARS ? html.slice(0, MAX_HTML_CHARS) : html;
+  for (const match of capped.matchAll(/href\s*=\s*["']([^"']+)["']/gi)) {
     const href = match[1];
     let url: URL;
     try {
