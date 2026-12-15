@@ -15,6 +15,7 @@ import {
   buildPresentationPolicy,
   resolvePresentation,
 } from "../_shared/monthlyReport/reportPresentation.ts";
+import { evaluateReportQuality } from "../_shared/monthlyReport/reportQualityGate.ts";
 import type {
   PresentationPolicy,
   ReportAiContent,
@@ -56,7 +57,7 @@ async function sendReport(
   const { data: report, error } = await supabaseAdmin
     .from("monthly_reports")
     .select(
-      "id, company_id, period, status, recipient_email, recipient_name, generated_html, ai_content, metrics, view_model, pdf_storage_path, presentation_overrides",
+      "id, company_id, period, status, recipient_email, recipient_name, generated_html, ai_content, metrics, view_model, pdf_storage_path, presentation_overrides, data_period_start, data_period_end, error",
     )
     .eq("id", reportId)
     .single();
@@ -151,6 +152,42 @@ async function sendReport(
     throw new Error(`Could not update report PDF: ${uploadError.message}`);
   }
 
+  // Granska om med den (ev. redigerade) texten så CRM:t visar aktuell poäng.
+  // Manuellt utskick blockeras INTE av grinden — Rasmus har sista ordet.
+  const { data: previousRow } = await supabaseAdmin
+    .from("monthly_reports")
+    .select("ai_content")
+    .eq("company_id", report.company_id)
+    .lt("data_period_end", report.data_period_start ?? report.period)
+    .not("ai_content", "is", null)
+    .order("data_period_end", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const quality = evaluateReportQuality({
+    aiContent,
+    viewModel,
+    presentation,
+    recipientEmail: recipientEmail ?? null,
+    recipientName: overrides.recipient_name ?? report.recipient_name,
+    // Reservtexten räknas som åtgärdad först när någon redigerat texten.
+    usedFallback:
+      !overrides.ai_content &&
+      typeof report.error === "string" &&
+      report.error.startsWith("AI-reservtext"),
+    expectedPeriod:
+      report.data_period_start && report.data_period_end
+        ? { start: report.data_period_start, end: report.data_period_end }
+        : null,
+    previousAiContent:
+      (previousRow?.ai_content as ReportAiContent | null) ?? null,
+    html,
+  });
+  const qualityFields = {
+    quality_score: quality.score,
+    quality_passed: quality.passed,
+    quality,
+  };
+
   // Preview-läge: spara om HTML/PDF + overrides, men skicka INTE och behåll draft.
   if (preview) {
     await supabaseAdmin
@@ -162,6 +199,7 @@ async function sendReport(
         recipient_email: recipientEmail ?? report.recipient_email,
         recipient_name: overrides.recipient_name ?? report.recipient_name,
         pdf_generated_at: new Date().toISOString(),
+        ...qualityFields,
       })
       .eq("id", reportId)
       .in("status", ["draft", "failed"]);
@@ -194,6 +232,7 @@ async function sendReport(
       generated_html: html,
       presentation_overrides: mergedOverrides,
       pdf_generated_at: new Date().toISOString(),
+      ...qualityFields,
     })
     .eq("id", reportId)
     .in("status", ["draft", "failed"])
