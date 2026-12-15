@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
+import { isValidBotSecret } from "./botAuth.ts";
 
 /**
  * Discord Bot API Gateway
@@ -375,15 +376,8 @@ Deno.serve(async (req: Request) =>
       return createErrorResponse(500, "DISCORD_BOT_SECRET not configured");
     }
 
-    const providedSecret = req.headers.get("x-bot-secret") || "";
-    const encoder = new TextEncoder();
-    const expectedBytes = encoder.encode(botSecret);
-    const providedBytes = encoder.encode(providedSecret);
-
-    if (
-      expectedBytes.byteLength !== providedBytes.byteLength ||
-      !crypto.subtle.timingSafeEqual(expectedBytes, providedBytes)
-    ) {
+    // Egen konstanttidsjämförelse: crypto.subtle.timingSafeEqual finns inte i Deno.
+    if (!isValidBotSecret(botSecret, req.headers.get("x-bot-secret"))) {
       return createErrorResponse(401, "Invalid bot secret");
     }
 
