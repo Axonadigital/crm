@@ -8,6 +8,14 @@ import {
   getPositiveIntegerField,
   parseRequiredJsonBody,
 } from "../_shared/http.ts";
+import {
+  type AllabolagEnrichOutcome,
+  allabolagHeartbeatStatus,
+  findAllabolagPage,
+  isAllabolagCompanyUrl,
+  runAllabolagBatch,
+  summarizeAllabolag,
+} from "../_shared/allabolagSearch.ts";
 
 // --- Types ---
 
@@ -25,9 +33,14 @@ interface AllabolagData {
 }
 
 // --- Allabolag Scraping ---
-// Allabolag.se doesn't have a public API, so we scrape the search results page.
-// We use Google Custom Search as a proxy to find the correct Allabolag page,
-// then fetch and parse key data from the page.
+// Allabolag.se har inget publikt API. Vi hittar bolagets sida via en sparad
+// länk eller Serper (site:allabolag.se) och tolkar nyckeldata ur sidan.
+//
+// 2026-12-15: Google Custom Search är borttaget helt. Det svarade 403 ("This
+// project does not have the access to Custom Search JSON API") på varje
+// anrop, och varje 403 loggades som "ingen Allabolag-sida" — bolaget
+// spärrades i 30 dagar fast ingen sökning gjorts. Serper-klienten ligger i
+// _shared/serper.ts och skiljer på träff, ingen träff, saknad och nekad nyckel.
 
 /**
  * Allabolag-länken vi redan HAR. 156 företag hade den liggande i
@@ -46,106 +59,9 @@ function storedAllabolagUrl(company: Record<string, unknown>): string | null {
   if (!Array.isArray(list)) return null;
   for (const item of list) {
     const url = (item as Record<string, unknown>)?.url;
-    if (
-      typeof url === "string" &&
-      url.includes("allabolag.se/") &&
-      !url.includes("/sok?") &&
-      !url.includes("/nyheter/")
-    ) {
-      return url;
-    }
+    if (isAllabolagCompanyUrl(url)) return url;
   }
   return null;
-}
-
-/**
- * Serper som söktjänst. Google Custom Search JSON API är inte aktiverat i
- * Googles projekt ("This project does not have the access to Custom Search
- * JSON API", HTTP 403, verifierat 2026-09-11), medan SERPER_API_KEY redan
- * används av enrich_company och fungerar.
- */
-async function searchAllabolagViaSerper(
-  companyName: string,
-  city: string | null,
-  apiKey: string,
-): Promise<{ link: string; snippet: string } | null> {
-  try {
-    const response = await fetch("https://google.serper.dev/search", {
-      method: "POST",
-      headers: { "X-API-KEY": apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        q: `"${companyName}"${city ? ` ${city}` : ""} site:allabolag.se`,
-        gl: "se",
-        hl: "sv",
-        num: 5,
-      }),
-    });
-    if (!response.ok) {
-      console.error(`Serper allabolag-sökning misslyckades: ${response.status}`);
-      return null;
-    }
-    const data = (await response.json()) as {
-      organic?: { link?: string; snippet?: string }[];
-    };
-    const hit = data.organic?.find(
-      (item) =>
-        typeof item.link === "string" &&
-        item.link.includes("allabolag.se/") &&
-        !item.link.includes("/sok?") &&
-        !item.link.includes("/nyheter/"),
-    );
-    return hit?.link ? { link: hit.link, snippet: hit.snippet ?? "" } : null;
-  } catch (err) {
-    console.error("Serper allabolag-fel:", err);
-    return null;
-  }
-}
-
-async function searchAllabolag(
-  companyName: string,
-  city: string | null,
-  googleApiKey: string,
-  googleCx: string,
-): Promise<AllabolagData | null> {
-  const locationSuffix = city ? ` ${city}` : "";
-  const query = encodeURIComponent(
-    `"${companyName}"${locationSuffix} site:allabolag.se`,
-  );
-
-  try {
-    const response = await fetch(
-      `https://www.googleapis.com/customsearch/v1?key=${googleApiKey}&cx=${googleCx}&q=${query}&num=3`,
-    );
-
-    if (!response.ok) {
-      // Kroppen behövs — ett blankt 403 säger inte om det är fel nyckel,
-      // avstängt API eller en nyckelbegränsning, och de har olika åtgärd.
-      const detail = await response.text().catch(() => "");
-      console.error(
-        `Google Custom Search failed: HTTP ${response.status} ${detail.slice(0, 400)}`,
-      );
-      return null;
-    }
-
-    const data = await response.json();
-    const allabolagLink = data.items?.find(
-      (item: { link: string }) =>
-        item.link.includes("allabolag.se/") &&
-        !item.link.includes("/sok?") &&
-        !item.link.includes("/nyheter/"),
-    );
-
-    if (!allabolagLink) {
-      console.warn(`No Allabolag page found for: ${companyName}`);
-      return null;
-    }
-
-    // Fetch the Allabolag page and extract data
-    return await scrapeAllabolagPage(allabolagLink.link, allabolagLink.snippet);
-  } catch (err) {
-    console.error("Allabolag search error:", err);
-    return null;
-  }
 }
 
 async function scrapeAllabolagPage(
@@ -305,19 +221,21 @@ function parseSnippetFallback(
 // --- Main Handler ---
 
 interface EnrichOneResult {
-  found: boolean;
+  outcome: AllabolagEnrichOutcome;
   fieldsUpdated: string[];
   data: AllabolagData | null;
 }
 
 /**
- * Berikar ETT företag. Bruten ur handlern 2026-09-11 så batchläget kan
- * återanvända exakt samma logik — inte en andra, avvikande kopia.
+ * Berikar ETT företag. Samma logik för knappen i CRM:et och batchläget.
+ *
+ * Bara när en sökning faktiskt gjorts och inte gav någon sida loggas ett
+ * misslyckande (som spärrar bolaget i 30 dagar). Saknad/nekad nyckel,
+ * kvotstopp och nätfel loggas INTE — då provas bolaget igen nästa körning.
  */
 async function enrichOne(
   companyId: number,
-  googleApiKey: string,
-  googleCx: string,
+  serperKey: string | null,
 ): Promise<EnrichOneResult> {
   const { data: company, error: companyError } = await supabaseAdmin
     .from("companies")
@@ -330,7 +248,7 @@ async function enrichOne(
     throw new Error(`Företag ${companyId} hittades inte`);
   }
 
-  // Tre källor i stigande kostnad: sparad länk (gratis), Serper, Google.
+  // Två källor i stigande kostnad: sparad länk (gratis), Serper.
   let allabolagData: AllabolagData | null = null;
   let source = "stored_link";
 
@@ -340,26 +258,24 @@ async function enrichOne(
   }
 
   if (!allabolagData) {
-    const serperKey = Deno.env.get("SERPER_API_KEY");
-    if (serperKey) {
-      source = "serper";
-      const hit = await searchAllabolagViaSerper(
-        company.name,
-        company.city,
-        serperKey,
-      );
-      if (hit) allabolagData = await scrapeAllabolagPage(hit.link, hit.snippet);
+    source = "serper";
+    const lookup = await findAllabolagPage(company.name, company.city, {
+      apiKey: serperKey,
+    });
+    if (lookup.status === "found") {
+      allabolagData = await scrapeAllabolagPage(lookup.link, lookup.snippet);
+    } else if (lookup.status !== "not_found") {
+      console.error(`enrich_allabolag ${companyId}: ${lookup.message}`);
+      return {
+        outcome: {
+          kind: "search_unavailable",
+          status: lookup.status,
+          message: lookup.message,
+        },
+        fieldsUpdated: [],
+        data: null,
+      };
     }
-  }
-
-  if (!allabolagData && googleApiKey && googleCx) {
-    source = "google_cse";
-    allabolagData = await searchAllabolag(
-      company.name,
-      company.city,
-      googleApiKey,
-      googleCx,
-    );
   }
 
   if (!allabolagData) {
@@ -369,7 +285,7 @@ async function enrichOne(
       status: "failed",
       error_message: "Ingen Allabolag-sida hittades",
     });
-    return { found: false, fieldsUpdated: [], data: null };
+    return { outcome: { kind: "not_found" }, fieldsUpdated: [], data: null };
   }
 
   // Fyll bara tomma fält — en människas uppgift vinner alltid.
@@ -404,32 +320,36 @@ async function enrichOne(
   });
 
   return {
-    found: true,
+    outcome: { kind: "enriched", withSni: Boolean(allabolagData.sni_code) },
     fieldsUpdated: Object.keys(updateData),
     data: allabolagData,
   };
 }
 
+async function writeHeartbeat(
+  status: "ok" | "failed",
+  startedAt: string,
+  message: string,
+  meta: Record<string, unknown>,
+): Promise<void> {
+  const { error } = await supabaseAdmin.from("mc_job_heartbeats").insert({
+    job: "enrich-allabolag",
+    status,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+    message: message.slice(0, 500),
+    meta,
+  });
+  if (error) console.error("heartbeat insert failed:", error.message);
+}
+
 /**
- * Batchläge för cron. Plockar företag som saknar SNI-kod — den är den
- * renaste indatan till branschklassificeraren (_shared/industrySegment.ts)
- * och saknades på samtliga 510 företag 2026-09-11, eftersom funktionen
- * bara gick att anropa manuellt per företag.
- *
- * OBS kvot: Google Custom Search ger 100 frågor per dygn gratis. Därför
- * en liten batch och ett dygnsvis schema, inte en timvis genomkörning.
+ * Batchläge för cron. Plockar företag som saknar SNI-kod (eller orgnr i
+ * läge "orgnr"). Saknas SERPER_API_KEY körs ingenting: heartbeat 'failed'
+ * med tydlig orsak och HTTP 503 med status "missing_key" — ingen krasch.
  */
 async function handleBatch(body: Record<string, unknown> | null) {
-  const googleApiKey = Deno.env.get("GOOGLE_CUSTOM_SEARCH_API_KEY") ?? "";
-  const googleCx = Deno.env.get("GOOGLE_CUSTOM_SEARCH_CX") ?? "";
-  const serperKey = Deno.env.get("SERPER_API_KEY");
-  // Serper räcker; Google CSE är bara tredje källan i enrichOne.
-  if (!serperKey && !(googleApiKey && googleCx)) {
-    return createErrorResponse(
-      500,
-      "SERPER_API_KEY eller GOOGLE_CUSTOM_SEARCH_API_KEY+CX krävs",
-    );
-  }
+  const serperKey = Deno.env.get("SERPER_API_KEY")?.trim() || null;
   // Läge "orgnr": företag UTAN organisationsnummer. 19 § MFL kräver att vi
   // vet bolagsformen innan ett kallt mejl går — utan orgnr spärrar grinden
   // som "unverified_company_form". 77 leads saknade orgnr 2026-09-26.
@@ -442,8 +362,21 @@ async function handleBatch(body: Record<string, unknown> | null) {
   const startedAt = new Date().toISOString();
   const deadline = Date.now() + 100_000;
 
+  if (!serperKey) {
+    const message =
+      "SERPER_API_KEY saknas — allabolag-berikningen kan inte söka. Lägg in nyckeln som edge-secret.";
+    await writeHeartbeat("failed", startedAt, message, {
+      status: "missing_key",
+      mode,
+    });
+    return createJsonResponse(
+      { success: false, status: "missing_key", message },
+      { status: 503 },
+    );
+  }
+
   // Hoppa över dem vi redan provat senaste månaden — annars mal jobbet
-  // samma omöjliga företag och bränner dygnskvoten.
+  // samma omöjliga företag och bränner kvoten.
   const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
   const { data: tried } = await supabaseAdmin
     .from("enrichment_log")
@@ -458,78 +391,76 @@ async function handleBatch(body: Record<string, unknown> | null) {
     .not("name", "is", null)
     .order("id", { ascending: true })
     .limit(limit + skip.size);
-  query = mode === "orgnr"
-    ? query.or("org_number.is.null,org_number.eq.").eq("lead_status", "new")
-    : query.is("sni_code", null);
+  query =
+    mode === "orgnr"
+      ? query.or("org_number.is.null,org_number.eq.").eq("lead_status", "new")
+      : query.is("sni_code", null);
   const { data: companies, error } = await query;
-  if (error) return createErrorResponse(500, error.message);
-
-  let considered = 0;
-  let enriched = 0;
-  let missing = 0;
-  let withSni = 0;
-  const failures: string[] = [];
-
-  for (const company of companies ?? []) {
-    if (Date.now() > deadline || considered >= limit) break;
-    if (skip.has(Number(company.id))) continue;
-    considered += 1;
-    try {
-      const result = await enrichOne(Number(company.id), googleApiKey, googleCx);
-      if (!result.found) {
-        missing += 1;
-        continue;
-      }
-      enriched += 1;
-      if (result.data?.sni_code) withSni += 1;
-    } catch (err) {
-      failures.push(err instanceof Error ? err.message : String(err));
-    }
+  if (error) {
+    await writeHeartbeat("failed", startedAt, `companies: ${error.message}`, {
+      mode,
+    });
+    return createErrorResponse(500, error.message);
   }
 
-  const summary =
-    `${enriched} berikade av ${considered} (${withSni} fick SNI-kod, ` +
-    `${missing} saknade allabolag-sida, ${failures.length} fel)`;
-  await supabaseAdmin.from("mc_job_heartbeats").insert({
-    job: "enrich-allabolag",
-    status: failures.length > 0 && enriched === 0 ? "failed" : "ok",
-    started_at: startedAt,
-    finished_at: new Date().toISOString(),
-    message: summary.slice(0, 500),
-    meta: { considered, enriched, with_sni: withSni, missing },
+  const candidates = (companies ?? []).filter((c) => !skip.has(Number(c.id)));
+  const result = await runAllabolagBatch(
+    candidates,
+    async (company) => (await enrichOne(Number(company.id), serperKey)).outcome,
+    { limit, deadline, now: () => Date.now() },
+  );
+
+  const summary = summarizeAllabolag(result);
+  const status = allabolagHeartbeatStatus(result);
+  await writeHeartbeat(status, startedAt, summary, {
+    mode,
+    considered: result.considered,
+    enriched: result.enriched,
+    with_sni: result.withSni,
+    missing: result.missing,
+    search_unavailable: result.searchUnavailable,
+    errors: result.errors.length,
+    stopped_reason: result.stoppedReason,
   });
 
   return createJsonResponse({
-    success: true,
-    considered,
-    enriched,
-    with_sni: withSni,
-    missing,
-    failures: failures.slice(0, 5),
+    success: status === "ok",
+    mode,
+    considered: result.considered,
+    enriched: result.enriched,
+    with_sni: result.withSni,
+    missing: result.missing,
+    search_unavailable: result.searchUnavailable,
+    stopped_reason: result.stoppedReason,
+    failures: result.errors.slice(0, 5),
     summary,
   });
 }
 
 async function handleEnrichAllabolag(req: Request) {
   try {
-    const googleApiKey = Deno.env.get("GOOGLE_CUSTOM_SEARCH_API_KEY");
-    const googleCx = Deno.env.get("GOOGLE_CUSTOM_SEARCH_CX");
-
-    if (!googleApiKey || !googleCx) {
-      return createErrorResponse(
-        500,
-        "GOOGLE_CUSTOM_SEARCH_API_KEY eller GOOGLE_CUSTOM_SEARCH_CX saknas",
-      );
-    }
-
     const body = await parseRequiredJsonBody(req);
     const company_id = getPositiveIntegerField(body, "company_id", {
       required: true,
     });
-
     if (company_id == null) return createErrorResponse(400, "company_id krävs");
-    const result = await enrichOne(company_id, googleApiKey ?? "", googleCx ?? "");
-    if (!result.found) {
+
+    const serperKey = Deno.env.get("SERPER_API_KEY")?.trim() || null;
+    const result = await enrichOne(company_id, serperKey);
+    if (result.outcome.kind === "search_unavailable") {
+      return createJsonResponse(
+        {
+          success: false,
+          status: result.outcome.status,
+          message:
+            result.outcome.status === "missing_key"
+              ? "Sökningen är inte konfigurerad (SERPER_API_KEY saknas)"
+              : "Sökningen gick inte att göra just nu",
+        },
+        { status: 503 },
+      );
+    }
+    if (result.outcome.kind === "not_found") {
       return createJsonResponse({
         success: false,
         message: "Kunde inte hitta företaget på Allabolag",
@@ -560,9 +491,10 @@ Deno.serve(async (req: Request) =>
       req.headers.get("x-cron-secret") ||
       new URL(req.url).searchParams.get("secret");
     if (cronSecret && provided === cronSecret) {
-      const body = (await req.clone().json().catch(() => null)) as
-        | Record<string, unknown>
-        | null;
+      const body = (await req
+        .clone()
+        .json()
+        .catch(() => null)) as Record<string, unknown> | null;
       try {
         return await handleBatch(body);
       } catch (err) {
@@ -572,9 +504,7 @@ Deno.serve(async (req: Request) =>
     }
 
     return AuthMiddleware(req, async (req) =>
-      UserMiddleware(req, async (req, _user) =>
-        handleEnrichAllabolag(req),
-      ),
+      UserMiddleware(req, async (req, _user) => handleEnrichAllabolag(req)),
     );
   }),
 );
