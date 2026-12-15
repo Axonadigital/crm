@@ -1,4 +1,9 @@
-import { CalendarClock, CalendarDays, Link as LinkIcon, Video } from "lucide-react";
+import {
+  CalendarClock,
+  CalendarDays,
+  Link as LinkIcon,
+  Video,
+} from "lucide-react";
 import { Link } from "react-router";
 import {
   useGetIdentity,
@@ -178,7 +183,12 @@ const CalendarAgendaItem = ({
             <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
               <CalendarClock className="size-3" />
               <span>
-                <DateField source="starts_at" record={event} showDate showTime />
+                <DateField
+                  source="starts_at"
+                  record={event}
+                  showDate
+                  showTime
+                />
               </span>
             </p>
           </div>
@@ -204,28 +214,37 @@ const CalendarAgendaItem = ({
           {event.contact_id ? (
             <p className="text-sm">
               <CalendarDays className="size-4 inline mr-2" />
-                <Link to={`/contacts/${event.contact_id}`} className="underline">
-                  {translate("resources.calendar_events.fields.contact_id")}
-                </Link>
+              <Link to={`/contacts/${event.contact_id}`} className="underline">
+                {translate("resources.calendar_events.fields.contact_id")}
+              </Link>
             </p>
           ) : null}
 
           {attendeeText ? (
             <p className="text-sm text-muted-foreground">
-              {translate("resources.calendar_events.fields.attendees")}: {attendeeText}
+              {translate("resources.calendar_events.fields.attendees")}:{" "}
+              {attendeeText}
             </p>
           ) : null}
 
           {event.source && (
             <p className="text-xs text-muted-foreground">
-              {translate("resources.calendar_events.fields.source")}: {event.source}
+              {translate("resources.calendar_events.fields.source")}:{" "}
+              {event.source}
             </p>
           )}
+
+          <GoogleSyncNote event={event} />
 
           <div className="flex flex-wrap items-center gap-2">
             {event.meet_link ? (
               <Button variant="outline" size="sm" asChild>
-                <a href={event.meet_link} target="_blank" rel="noreferrer" className="inline-flex items-center">
+                <a
+                  href={event.meet_link}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center"
+                >
                   <Video className="size-4 mr-2" />
                   {translate("resources.calendar_events.actions.join_meeting")}
                 </a>
@@ -240,7 +259,9 @@ const CalendarAgendaItem = ({
             >
               {event.status === "completed"
                 ? translate("resources.calendar_events.actions.mark_scheduled")
-                : translate("resources.calendar_events.actions.toggle_complete")}
+                : translate(
+                    "resources.calendar_events.actions.toggle_complete",
+                  )}
             </Button>
 
             <Button
@@ -264,8 +285,8 @@ const CalendarAgendaItem = ({
                 }
                 target={
                   event.meeting_provider === "google_meet" && event.meet_link
-                  ? "_blank"
-                  : undefined
+                    ? "_blank"
+                    : undefined
                 }
                 rel="noreferrer"
               >
@@ -282,12 +303,11 @@ const CalendarAgendaItem = ({
   );
 };
 
-export const CalendarIterator = ({
-  compact,
-}: {
-  compact?: boolean;
-}) => {
-  const { data, isPending, error } = useListContext<CalendarEvent, Identifier>();
+export const CalendarIterator = ({ compact }: { compact?: boolean }) => {
+  const { data, isPending, error } = useListContext<
+    CalendarEvent,
+    Identifier
+  >();
 
   if (error) {
     return null;
@@ -299,5 +319,23 @@ export const CalendarIterator = ({
       isPending={isPending}
       compact={compact}
     />
+  );
+};
+
+type GoogleSyncMetadata = {
+  status?: "synced" | "not_configured" | "failed";
+  message?: string;
+};
+
+/** Visar när ett möte inte kom in i Google-kalendern, och varför. */
+const GoogleSyncNote = ({ event }: { event: CalendarEvent }) => {
+  const sync = event.metadata?.google_sync as GoogleSyncMetadata | undefined;
+  if (!sync || sync.status === "synced") return null;
+  return (
+    <p className="text-xs break-words text-red-700 dark:text-red-300">
+      Inte i Google-kalendern
+      {sync.status === "not_configured" ? " (kopplingen är inte inställd)" : ""}
+      {sync.message ? `: ${sync.message}` : ""}
+    </p>
   );
 };
