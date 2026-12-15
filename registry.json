@@ -654,6 +654,10 @@
           "type": "registry:component"
         },
         {
+          "path": "src/components/atomic-crm/misc/GoogleIntegrationStatus.tsx",
+          "type": "registry:component"
+        },
+        {
           "path": "src/components/atomic-crm/misc/EditSheet.tsx",
           "type": "registry:component"
         },
