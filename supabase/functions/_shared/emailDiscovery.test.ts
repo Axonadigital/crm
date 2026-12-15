@@ -6,8 +6,64 @@ import {
   extractEmailCandidates,
   isThirdPartySite,
   isUsableEmail,
+  MAX_HTML_CHARS,
   rankEmail,
+  scanEmails,
 } from "./emailDiscovery";
+
+/**
+ * CPU-budget (2026-12-15): den gamla regexen /[a-z0-9._%+-]+@.../g tog
+ * kvadratisk tid på långa bokstavsföljder utan "@" — en inbäddad base64-bild
+ * räckte för att döda discover_emails på "CPU Time exceeded". Gränserna här
+ * är generösa (CI-maskiner är långsamma) men ligger flera tiopotenser under
+ * vad den gamla regexen behövde för samma indata.
+ */
+describe("CPU-budget", () => {
+  const base64Blob = "A".repeat(2_000_000);
+
+  it("en sida med 2 MB base64 utan @ tolkas på långt under en sekund", () => {
+    const html = `<img src="data:image/png;base64,${base64Blob}"><a href="mailto:info@bolag.se">x</a>`;
+    const started = performance.now();
+    const found = extractEmailCandidates(html);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(500);
+    // Adressen ligger efter taket, så den ska INTE hittas — taket gäller.
+    expect(html.length).toBeGreaterThan(MAX_HTML_CHARS);
+    expect(found).toEqual([]);
+  });
+
+  it("många @ i rad (t.ex. minifierad JS) är fortfarande linjärt", () => {
+    const text = "a@".repeat(150_000);
+    const started = performance.now();
+    scanEmails(text);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
+  it("contactPageUrls läser bara upp till taket", () => {
+    const html = `${"x".repeat(MAX_HTML_CHARS)}<a href="/kontakt">Kontakt</a>`;
+    expect(contactPageUrls(html, "https://bolag.se")).toEqual([]);
+  });
+});
+
+describe("scanEmails", () => {
+  it("hittar adresser och tar bort avslutande punkt", () => {
+    expect(scanEmails("Mejla info@bolag.se. Eller sälj@x")).toEqual([
+      "info@bolag.se",
+    ]);
+  });
+
+  it("kräver toppdomän", () => {
+    expect(scanEmails("user@localhost")).toEqual([]);
+  });
+});
+
+describe("trasig mailto-kodning", () => {
+  it("kastar inte på ogiltig procentkodning", () => {
+    const html = `<a href="mailto:info%E0%A4%A@bolag.se">x</a><p>kontakt@bolag.se</p>`;
+    expect(() => extractEmailCandidates(html)).not.toThrow();
+    expect(extractEmailCandidates(html)).toContain("kontakt@bolag.se");
+  });
+});
 
 describe("extractEmailCandidates", () => {
   it("hittar adressen i en mailto-länk", () => {
@@ -142,7 +198,9 @@ describe("rankEmail", () => {
   });
 
   it("rankar kontakt@ och hej@ som likvärdiga förstahandsval", () => {
-    expect(rankEmail("kontakt@f.se", "f.se")).toBe(rankEmail("info@f.se", "f.se"));
+    expect(rankEmail("kontakt@f.se", "f.se")).toBe(
+      rankEmail("info@f.se", "f.se"),
+    );
     expect(rankEmail("hej@f.se", "f.se")).toBe(rankEmail("info@f.se", "f.se"));
   });
 
@@ -160,7 +218,9 @@ describe("rankEmail", () => {
   });
 
   it("behandlar www-prefix som samma domän", () => {
-    expect(rankEmail("info@f.se", "www.f.se")).toBe(rankEmail("info@f.se", "f.se"));
+    expect(rankEmail("info@f.se", "www.f.se")).toBe(
+      rankEmail("info@f.se", "f.se"),
+    );
   });
 });
 
@@ -176,7 +236,9 @@ describe("bestEmailFromHtml", () => {
     const html = `
       <a href="mailto:info@hitta.se">Hitta</a>
       <a href="mailto:anders@byggfirman.se">Anders</a>`;
-    expect(bestEmailFromHtml(html, "byggfirman.se")).toBe("anders@byggfirman.se");
+    expect(bestEmailFromHtml(html, "byggfirman.se")).toBe(
+      "anders@byggfirman.se",
+    );
   });
 
   it("returnerar null när sidan inte har någon användbar adress", () => {
@@ -202,7 +264,9 @@ describe("contactPageUrls", () => {
 
   it("klarar absoluta länkar och engelska varianter", () => {
     const html = `<a href="https://f.se/contact-us">Contact</a>`;
-    expect(contactPageUrls(html, "https://f.se")).toContain("https://f.se/contact-us");
+    expect(contactPageUrls(html, "https://f.se")).toContain(
+      "https://f.se/contact-us",
+    );
   });
 
   it("hoppar över länkar till andra domäner", () => {
@@ -232,8 +296,12 @@ describe("isThirdPartySite", () => {
 
   // Båda låg registrerade som "hemsida" i CRM:et 2026-09-11.
   it("känner igen nyhets- och utbildningsportaler", () => {
-    expect(isThirdPartySite("https://www.utbildning.se/kurser/sergel-talarkonst/")).toBe(true);
-    expect(isThirdPartySite("https://www.ltz.se/2023-06-10/hon-bytte-taxin")).toBe(true);
+    expect(
+      isThirdPartySite("https://www.utbildning.se/kurser/sergel-talarkonst/"),
+    ).toBe(true);
+    expect(
+      isThirdPartySite("https://www.ltz.se/2023-06-10/hon-bytte-taxin"),
+    ).toBe(true);
   });
 
   it("släpper igenom en riktig företagssajt", () => {
