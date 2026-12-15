@@ -1342,6 +1342,10 @@
           "type": "registry:component"
         },
         {
+          "path": "src/components/atomic-crm/companies/ReportQualityPanel.tsx",
+          "type": "registry:component"
+        },
+        {
           "path": "src/components/atomic-crm/companies/MonthlyReportModal.tsx",
           "type": "registry:component"
         },

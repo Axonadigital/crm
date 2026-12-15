@@ -1013,6 +1013,24 @@ export type ReportViewModel = {
   };
 };
 
+/** En brist som kvalitetsgrinden hittat (speglar _shared/monthlyReport/reportQualityGate.ts). */
+export type ReportQualityIssue = {
+  code: string;
+  severity: "blocker" | "major" | "minor";
+  message: string;
+  field?: string;
+  excerpt?: string;
+};
+
+export type ReportQualityResult = {
+  version: number;
+  score: number;
+  passed: boolean;
+  blockers: number;
+  issues: ReportQualityIssue[];
+  checked_at: string;
+};
+
 /** En månatlig kundrapport (draft → godkänd → skickad). Tabell: monthly_reports. */
 export type MonthlyReport = {
   company_id: Identifier;
@@ -1034,6 +1052,10 @@ export type MonthlyReport = {
   pdf_generated_at?: string | null;
   view_model?: ReportViewModel | null;
   presentation_overrides?: Partial<PresentationPolicy> | null;
+  /** Kvalitetsgrindens resultat. NULL = rapporten skapades före grinden. */
+  quality_score?: number | null;
+  quality_passed?: boolean | null;
+  quality?: ReportQualityResult | null;
   approval_token: string;
   email_send_id?: number | null;
   error?: string | null;

@@ -43,6 +43,7 @@ import type {
   ReportAiContent,
 } from "../types";
 import type { VisibilityDataProvider } from "./visibility/types";
+import { ReportQualityPanel } from "./ReportQualityPanel";
 
 /** Kundvända visningsreglage i granskningsvyn (label + förklaring). */
 const PRESENTATION_TOGGLES: Array<{
@@ -748,6 +749,13 @@ export const MonthlyReportModal = ({
                   perioden. Kör "Hämta historik" på Kund-fliken och generera om.
                 </div>
               ) : null}
+
+              <ReportQualityPanel
+                quality={report.quality}
+                isDirty={
+                  JSON.stringify(ai) !== JSON.stringify(report.ai_content ?? {})
+                }
+              />
 
               <div className="grid gap-3 border-t pt-4">
                 <div className="flex items-center gap-2 text-sm font-medium">
