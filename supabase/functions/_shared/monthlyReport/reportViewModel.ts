@@ -268,7 +268,7 @@ function buildFallbackActionPlan(
           "Grunden är på plats — nu handlar det om att fortsätta bygga synlighet steg för steg.",
         how_we_help:
           "Vi fortsätter med löpande innehålls- och synlighetsarbete så att utvecklingen håller i sig.",
-        next_step: "Hör av er så stämmer vi av nästa fokus tillsammans.",
+        next_step: "Ska vi stämma av nästa fokus tillsammans?",
       },
     ];
   }
@@ -277,7 +277,7 @@ function buildFallbackActionPlan(
     what_we_see: rec.title,
     what_it_means: rec.description,
     how_we_help: `Med ${rec.service} arbetar vi praktiskt med just det här och gör förbättringen mätbar över tid.`,
-    next_step: "Hör av er så lägger vi en konkret plan för nästa steg.",
+    next_step: "Vill ni att vi tar fram en konkret plan för det här?",
   }));
 }
 
