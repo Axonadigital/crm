@@ -28,6 +28,7 @@ och push till `main`.
 | `database/002_security_rls_and_grants.test.sql` | RLS på alla tabeller, inga anon-rättigheter utom `init_state`, vyer med `security_invoker`, `integration_tokens` utan policyer, `call_logs` bara för inloggade |
 | `database/003_guard_new_objects.test.sql`    | Spärrar för nya objekt: T-24 (ingen `USING (true)`) och T-25 (uttrycklig `REVOKE`/`GRANT` på nya tabeller och funktioner)                               |
 | `database/004_security_invoker_execute.test.sql` | De 19 `SECURITY INVOKER`-funktionerna från `20261130130000_revoke_anon_execute_invoker_functions.sql`: anon nej, authenticated och service_role ja |
+| `database/150_ops_health_guard.test.sql` | Driftvakten: fejkade pg_net-svar (546/500/timeout) och gamla Fortnox-/rapportkörningar blir larm, inget larm när allt är grönt, ingen krasch utan webhook, en sammanfattning per körning, dedup per fel och dygn |
 | `database/900_example_new_table_and_function.test.sql` | Mönsterexempel att kopiera för varje ny tabell och funktion                                                                                     |
 
 ## Lägga till tester för en ny tabell eller funktion
