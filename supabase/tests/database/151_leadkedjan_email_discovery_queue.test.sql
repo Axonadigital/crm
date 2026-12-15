@@ -1,4 +1,4 @@
--- Leadkedjan (20261215100000_leadkedjan_email_discovery_queue.sql):
+-- Leadkedjan (20261216100000_leadkedjan_email_discovery_queue.sql):
 --  * email_discovery_queue: RLS, rättigheter, seed/claim/complete/release med
 --    fencing, självläkning och återförsök;
 --  * enroll_from_scan_results: en trasig eller ofullständig kandidat hoppas
@@ -185,7 +185,7 @@ SELECT lives_ok($$SELECT public.check_lead_chain_health()$$,
 -- ---------------------------------------------------------------------------
 -- is_suppressed() läser public.import_blocklist, men ingen migration skapar
 -- tabellen (den finns bara i produktionen). På en databas byggd från
--- migrationerna kastar därför VARJE kandidat — före 20261215100000 fällde det
+-- migrationerna kastar därför VARJE kandidat — före 20261216100000 fällde det
 -- hela enrollment-körningen. Minimal fixtur här så grinden kan köras; testet
 -- ovan visar samtidigt att ett sådant fel numera bara drabbar en kandidat.
 CREATE TABLE IF NOT EXISTS public.import_blocklist (

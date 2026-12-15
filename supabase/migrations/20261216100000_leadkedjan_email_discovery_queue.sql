@@ -443,7 +443,7 @@ BEGIN
 END $$;
 
 COMMENT ON FUNCTION public.enroll_from_scan_results IS
-  'Scan-resultat → enrollment. trigger_config styr poängband, ålder, (valfritt) segments-filter och auto_enroll=false. Varje kandidat isoleras: fel loggas som failed, ofullständiga leads som skipped_unverified med detail.reason (20261215100000).';
+  'Scan-resultat → enrollment. trigger_config styr poängband, ålder, (valfritt) segments-filter och auto_enroll=false. Varje kandidat isoleras: fel loggas som failed, ofullständiga leads som skipped_unverified med detail.reason (20261216100000).';
 
 -- Heartbeat med de nya räknarna; 'failed' när kandidater föll och ingen
 -- skrevs in, så driftvakten ser det.

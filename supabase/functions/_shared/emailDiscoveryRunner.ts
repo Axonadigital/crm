@@ -5,7 +5,7 @@
  * på Supabase CPU-gräns ("CPU Time exceeded", HTTP 546) i 12 av 12 körningar
  * 10 och 14 dec. Inget svar kom tillbaka, ingen heartbeat skrevs, inget företag
  * fick adress och leadkedjan stod still. Nu:
- *  - kön (migration 20261215100000) håller ett tillstånd per företag:
+ *  - kön (migration 20261216100000) håller ett tillstånd per företag:
  *    pending → processing → found | none | failed,
  *  - varje anrop tar bara några få företag och slutar långt före gränsen,
  *  - det som inte hann göras lämnas tillbaka som pending och tas nästa tick.
