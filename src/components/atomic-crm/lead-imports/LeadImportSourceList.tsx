@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { TopToolbar } from "../layout/TopToolbar";
 import { LeadImportFilterSettings } from "./LeadImportFilterSettings";
+import { GoogleIntegrationStatus } from "../misc/GoogleIntegrationStatus";
 import type { LeadImportSource } from "../types";
 import type { CrmDataProvider } from "../providers/supabase/dataProvider";
 
@@ -326,33 +327,36 @@ const TriggerImportButton = () => {
 
 export const LeadImportSourceList = () => {
   return (
-    <List
-      title="Lead-importkällor"
-      actions={<LeadImportActions />}
-      sort={{ field: "updated_at", order: "DESC" }}
-      perPage={10}
-    >
-      <DataTable>
-        <DataTable.Col source="name" label="Namn" />
-        <DataTable.Col source="is_active" label="Aktiv">
-          <ActiveBadge />
-        </DataTable.Col>
-        <DataTable.Col source="batch_size_default" label="Standardbatch" />
-        <DataTable.Col source="last_imported_row" label="Senaste rad" />
-        <DataTable.Col source="last_run_status" label="Senaste status">
-          <LastRunStatusField />
-        </DataTable.Col>
-        <DataTable.Col source="last_successful_run_at" label="Senast lyckad">
-          <LastSuccessfulRunField />
-        </DataTable.Col>
-        <DataTable.Col source="last_run_message" label="Meddelande" />
-        <DataTable.Col label="Filter">
-          <LeadImportFilterSettings />
-        </DataTable.Col>
-        <DataTable.Col label="Kör nu">
-          <TriggerImportButton />
-        </DataTable.Col>
-      </DataTable>
-    </List>
+    <div className="space-y-4">
+      <GoogleIntegrationStatus kind="sheets" />
+      <List
+        title="Lead-importkällor"
+        actions={<LeadImportActions />}
+        sort={{ field: "updated_at", order: "DESC" }}
+        perPage={10}
+      >
+        <DataTable>
+          <DataTable.Col source="name" label="Namn" />
+          <DataTable.Col source="is_active" label="Aktiv">
+            <ActiveBadge />
+          </DataTable.Col>
+          <DataTable.Col source="batch_size_default" label="Standardbatch" />
+          <DataTable.Col source="last_imported_row" label="Senaste rad" />
+          <DataTable.Col source="last_run_status" label="Senaste status">
+            <LastRunStatusField />
+          </DataTable.Col>
+          <DataTable.Col source="last_successful_run_at" label="Senast lyckad">
+            <LastSuccessfulRunField />
+          </DataTable.Col>
+          <DataTable.Col source="last_run_message" label="Meddelande" />
+          <DataTable.Col label="Filter">
+            <LeadImportFilterSettings />
+          </DataTable.Col>
+          <DataTable.Col label="Kör nu">
+            <TriggerImportButton />
+          </DataTable.Col>
+        </DataTable>
+      </List>
+    </div>
   );
 };
