@@ -16,6 +16,7 @@ import {
   DEFAULT_PRESENTATION,
 } from "./reportPresentation.ts";
 import type {
+  MetricTrend,
   PresentationPolicy,
   ReportActionItem,
   ReportAiContent,
@@ -74,6 +75,32 @@ function deltaPill(
   );
 }
 
+/**
+ * Under denna nivå blir procent brus ("+150 %" på 2 → 5 klick) — visa då
+ * den absoluta förändringen i stället. Samma regel som AI-prompten och
+ * kvalitetsgrinden (small_base_percentage).
+ */
+export const SMALL_BASE_THRESHOLD = 20;
+
+function countTrendPill(trend: MetricTrend): string {
+  if (
+    trend.previous != null &&
+    trend.previous < SMALL_BASE_THRESHOLD &&
+    trend.deltaAbsolute != null
+  ) {
+    const diff = Math.round(trend.deltaAbsolute);
+    if (diff === 0) return pillHtml(c.slateTint, c.slate, "Stabilt");
+    const fg = diff > 0 ? c.green : c.amber;
+    const bg = diff > 0 ? c.greenTint : c.amberTint;
+    return pillHtml(
+      bg,
+      fg,
+      `${triangle(diff > 0, fg)}${diff > 0 ? "+" : ""}${diff}&nbsp;st`,
+    );
+  }
+  return deltaPill(trend.deltaPct);
+}
+
 /** Trend-pill för snittposition (heltalssteg, lägre är bättre). */
 function positionPill(deltaAbs: number | null): string {
   if (deltaAbs == null) return "";
@@ -86,7 +113,7 @@ function positionPill(deltaAbs: number | null): string {
   return pillHtml(
     bg,
     fg,
-    `${triangle(improved, fg)}${word} ${Math.abs(deltaAbs).toFixed(1)}`,
+    `${triangle(improved, fg)}${word} ${Math.abs(deltaAbs).toFixed(1).replace(".", ",")}`,
   );
 }
 
@@ -262,7 +289,7 @@ function keywordMoverRow(
   const color = improved ? c.green : c.amber;
   return `<tr>
     <td style="font-size:13px;font-weight:600;color:${c.ink};padding:6px 0;border-top:1px solid ${c.hairline};">${escapeHtml(m.query)}</td>
-    <td align="right" style="font-size:12px;color:${color};padding:6px 0;white-space:nowrap;border-top:1px solid ${c.hairline};">${triangle(improved, color)}${Math.abs(m.delta).toFixed(1)}&nbsp;platser (→ pos&nbsp;${m.current.toFixed(1)})</td>
+    <td align="right" style="font-size:12px;color:${color};padding:6px 0;white-space:nowrap;border-top:1px solid ${c.hairline};">${triangle(improved, color)}${Math.abs(m.delta).toFixed(1).replace(".", ",")}&nbsp;platser (→ pos&nbsp;${m.current.toFixed(1).replace(".", ",")})</td>
   </tr>`;
 }
 
@@ -356,7 +383,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
         kpiCard(
           "Klick från Google",
           metrics.clicks.current.toLocaleString("sv-SE"),
-          deltaPill(metrics.clicks.deltaPct),
+          countTrendPill(metrics.clicks),
           miniBars(metrics.clicks.previous, metrics.clicks.current),
         ),
       );
@@ -366,7 +393,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
         kpiCard(
           "Visningar i sök",
           metrics.impressions.current.toLocaleString("sv-SE"),
-          deltaPill(metrics.impressions.deltaPct),
+          countTrendPill(metrics.impressions),
           miniBars(metrics.impressions.previous, metrics.impressions.current),
         ),
       );
@@ -385,7 +412,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
       cards.push(
         kpiCard(
           "Snittposition (lägre är bättre)",
-          metrics.position.current.toFixed(1),
+          metrics.position.current.toFixed(1).replace(".", ","),
           positionPill(metrics.position.deltaAbsolute),
           "",
         ),
@@ -394,7 +421,9 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
   }
   // Laddtidskortet visas bara när laddtiden faktiskt är bra (Axona-ägd siffra).
   if (pres.showLcp && metrics.lcp_ms.current != null) {
-    const seconds = (metrics.lcp_ms.current / 1000).toFixed(1);
+    const seconds = (metrics.lcp_ms.current / 1000)
+      .toFixed(1)
+      .replace(".", ",");
     cards.push(
       kpiCard(
         "Laddtid (mobil)",
@@ -524,7 +553,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
                       (q, i) =>
                         `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
                           <td style="font-size:14px;font-weight:600;color:${c.ink};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}">${escapeHtml(q.query)}</td>
-                          <td align="right" style="font-size:13px;color:${c.muted};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}white-space:nowrap;">${q.clicks.toLocaleString("sv-SE")} klick · pos ${q.position.toFixed(1)}</td>
+                          <td align="right" style="font-size:13px;color:${c.muted};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}white-space:nowrap;">${q.clicks.toLocaleString("sv-SE")} klick · pos ${q.position.toFixed(1).replace(".", ",")}</td>
                         </tr></table>`,
                     )
                     .join("")}
@@ -562,7 +591,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
                       (k, i) =>
                         `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
                           <td style="font-size:14px;font-weight:600;color:${c.ink};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}">${escapeHtml(k.query)}</td>
-                          <td align="right" style="font-size:13px;color:${c.muted};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}white-space:nowrap;">${k.impressions.toLocaleString("sv-SE")} visningar · pos ${k.position.toFixed(1)}</td>
+                          <td align="right" style="font-size:13px;color:${c.muted};padding:7px 0;${i ? `border-top:1px solid ${c.hairline};` : ""}white-space:nowrap;">${k.impressions.toLocaleString("sv-SE")} visningar · pos ${k.position.toFixed(1).replace(".", ",")}</td>
                         </tr></table>`,
                     )
                     .join("")}
@@ -606,7 +635,7 @@ export function buildReportEmailHtml(input: BuildReportEmailInput): string {
              <a href="${escapeHtml(primaryCtaUrl)}" style="display:inline-block;font-family:${FONT};font-size:15px;font-weight:700;color:#fff;text-decoration:none;padding:14px 30px;border-radius:10px;">Boka 15 min genomgång</a>
            </td></tr></table>
            <p style="margin:12px 0 0;font-size:13px;color:${c.faint};line-height:1.6;text-align:center;">Vi går igenom rapporten, visar vad siffrorna betyder och rekommenderar nästa konkreta steg.</p>
-           <p style="margin:18px 0 0;font-size:13px;color:${c.faint};line-height:1.6;text-align:center;">Vill du hellre ta det via mejl? <a href="${safeMailto}" style="color:${c.accentText};font-weight:600;text-decoration:none;">Svara på detta mejl</a> så återkommer vi med ett konkret förslag.</p>`,
+           <p style="margin:18px 0 0;font-size:13px;color:${c.faint};line-height:1.6;text-align:center;">Passar det bättre med mejl? <a href="${safeMailto}" style="color:${c.accentText};font-weight:600;text-decoration:none;">Skriv gärna några rader</a>, så återkommer vi med ett konkret förslag.</p>`,
         )}
 
         <tr><td style="height:8px;font-size:0;line-height:8px;">&nbsp;</td></tr>

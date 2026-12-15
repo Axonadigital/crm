@@ -21,6 +21,7 @@ import {
 } from "../_shared/monthlyReport/buildReportEmailHtml.ts";
 import { notifyReportDiscord } from "../_shared/monthlyReport/notifyReportDiscord.ts";
 import type {
+  ReportAiContent,
   ReportSnapshot,
   UpsellOffer,
 } from "../_shared/monthlyReport/types.ts";
@@ -32,6 +33,11 @@ import { buildPresentationPolicy } from "../_shared/monthlyReport/reportPresenta
 import { buildReportPdf } from "../_shared/monthlyReport/buildReportPdf.ts";
 import { previousCalendarMonth } from "../_shared/visibilityPeriods.ts";
 import { aggregateSearchConsole } from "../_shared/monthlyReport/aggregateSnapshots.ts";
+import { evaluateReportQuality } from "../_shared/monthlyReport/reportQualityGate.ts";
+import {
+  pickRecipient,
+  type RecipientContact,
+} from "../_shared/monthlyReport/pickRecipient.ts";
 
 /**
  * Generate Monthly Reports — skapar en DRAFT-månadsrapport per kund (godkännande-
@@ -149,7 +155,9 @@ function aggregateReportSnapshot(
 function sumEngagement(
   rows: Array<ReportSnapshot["engagement"] | null>,
 ): ReportSnapshot["engagement"] {
-  const present = rows.filter((r): r is NonNullable<ReportSnapshot["engagement"]> => r != null);
+  const present = rows.filter(
+    (r): r is NonNullable<ReportSnapshot["engagement"]> => r != null,
+  );
   if (present.length === 0) return null;
   return present.reduce(
     (acc, r) => ({
@@ -165,7 +173,9 @@ function sumEngagement(
 function sumGbpActions(
   rows: Array<ReportSnapshot["gbp_actions"] | null>,
 ): ReportSnapshot["gbp_actions"] {
-  const present = rows.filter((r): r is NonNullable<ReportSnapshot["gbp_actions"]> => r != null);
+  const present = rows.filter(
+    (r): r is NonNullable<ReportSnapshot["gbp_actions"]> => r != null,
+  );
   if (present.length === 0) return null;
   return present.reduce(
     (acc, r) => ({
@@ -229,31 +239,46 @@ async function loadUpsellCatalog(): Promise<UpsellOffer[]> {
 async function resolveRecipient(
   companyId: number,
 ): Promise<{ email: string | null; name: string | null }> {
-  const { data: contacts } = await supabaseAdmin
+  // OBS: contacts har ingen created_at — ordna på first_seen. Tidigare
+  // sorterades på created_at, frågan föll tyst och alla utkast fick
+  // recipient_email = NULL (se pickRecipient.ts).
+  const { data: contacts, error } = await supabaseAdmin
     .from("contacts")
-    .select("first_name, last_name, email_jsonb, created_at")
+    .select("id, first_name, last_name, email_jsonb, first_seen")
     .eq("company_id", companyId)
-    .order("created_at", { ascending: true });
-
-  if (!contacts || contacts.length === 0) return { email: null, name: null };
-
-  type C = {
-    first_name?: string | null;
-    last_name?: string | null;
-    email_jsonb?: Array<{ email: string; type: string }> | null;
-  };
-  const nameOf = (c: C) =>
-    [c.first_name, c.last_name].filter(Boolean).join(" ").trim() || null;
-
-  for (const contact of contacts as C[]) {
-    const work = (contact.email_jsonb ?? []).find((e) => e.type === "Work");
-    if (work?.email) return { email: work.email, name: nameOf(contact) };
+    .order("first_seen", { ascending: true, nullsFirst: false });
+  if (error) {
+    console.error(
+      `resolveRecipient(${companyId}) misslyckades: ${error.message}`,
+    );
+    return { email: null, name: null };
   }
-  for (const contact of contacts as C[]) {
-    const any = (contact.email_jsonb ?? [])[0];
-    if (any?.email) return { email: any.email, name: nameOf(contact) };
+  return pickRecipient(contacts as RecipientContact[] | null);
+}
+
+/**
+ * Senaste tidigare rapporttext för kunden (före den här perioden). Matas in i
+ * prompten och kvalitetsgrinden så att samma formuleringar inte återkommer
+ * månad efter månad. Fel här får aldrig stoppa rapporten → null.
+ */
+async function loadPreviousAiContent(
+  companyId: number,
+  beforeStart: string,
+): Promise<ReportAiContent | null> {
+  const { data, error } = await supabaseAdmin
+    .from("monthly_reports")
+    .select("ai_content")
+    .eq("company_id", companyId)
+    .lt("data_period_end", beforeStart)
+    .not("ai_content", "is", null)
+    .order("data_period_end", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) {
+    console.warn("loadPreviousAiContent failed:", error.message);
+    return null;
   }
-  return { email: null, name: null };
+  return (data?.ai_content as ReportAiContent | null) ?? null;
 }
 
 // --- Kärna: skapa draft för ett företag ---
@@ -394,7 +419,13 @@ async function generateReportForCompany(
   };
 
   if (!latest) {
-    const id = await writeRow({ status: "skipped", error: "no snapshot" });
+    const id = await writeRow({
+      status: "skipped",
+      error: "no snapshot",
+      quality_score: null,
+      quality_passed: null,
+      quality: null,
+    });
     return { report_id: id, status: "skipped_no_snapshot" };
   }
 
@@ -457,6 +488,10 @@ async function generateReportForCompany(
         ? periodLabelSv(previous.period_start, previous.period_end)
         : "den första månaden i perioden";
 
+  const previousAiContent = await loadPreviousAiContent(
+    companyId,
+    reportPeriod.startDate,
+  );
   const { prompt, systemPrompt } = buildMonthlyReportPrompts({
     companyName: company.name,
     contactName: recipient.name,
@@ -468,6 +503,7 @@ async function generateReportForCompany(
     hasSearchData,
     presentation,
     comparisonLabel,
+    previousContent: previousAiContent,
   });
 
   let content = buildFallbackReportContent(viewModel, recipient.name);
@@ -544,8 +580,29 @@ async function generateReportForCompany(
     throw new Error(`PDF upload failed: ${pdfUploadError.message}`);
   }
 
+  // Kvalitetsgrinden körs innan utkastet markeras klart. Den stoppar inte
+  // utkastet (Rasmus kan rätta i CRM:t) men resultatet avgör om rapporten
+  // någonsin får skickas automatiskt (app_flags.monthly_reports_auto_send).
+  const quality = evaluateReportQuality({
+    aiContent: content,
+    viewModel,
+    presentation,
+    recipientEmail: recipient.email,
+    recipientName: recipient.name,
+    usedFallback: !usedGeneratedContent,
+    expectedPeriod: {
+      start: reportPeriod.startDate,
+      end: reportPeriod.endDate,
+    },
+    previousAiContent,
+    html,
+  });
+
   const reportId = await writeRow({
     status: "draft",
+    quality_score: quality.score,
+    quality_passed: quality.passed,
+    quality,
     snapshot_id: latest.id ?? null,
     previous_snapshot_id: previous?.id ?? null,
     recipient_email: recipient.email,
@@ -583,6 +640,10 @@ async function generateReportForCompany(
         `**Period:** ${periodLabel}\n` +
         `**Mottagare:** ${recipientLine}\n` +
         `**Föreslagen upsell:** ${selectedUpsell?.label ?? "ingen"}\n` +
+        `**Kvalitet:** ${quality.score}/100 ${quality.passed ? "✅ klarar grinden" : `⚠️ ${quality.blockers} blockerande, ${quality.issues.length} brister`}\n` +
+        (quality.issues[0] && !quality.passed
+          ? `↳ ${quality.issues[0].message.slice(0, 160)}\n`
+          : "") +
         (aiFallbackReason
           ? `ℹ️ **Reservtext användes:** ${aiFallbackReason.slice(0, 120)}\n`
           : "") +

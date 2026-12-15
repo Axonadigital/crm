@@ -5,6 +5,10 @@ import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { getServiceKey, serverKeyHeaders } from "../_shared/serverKeys.ts";
 import { authorizeServerOrTeamUser } from "../_shared/serverOrTeamAuth.ts";
 import {
+  type ContactClient,
+  findFirstCompanyContact,
+} from "./companyContact.ts";
+import {
   buildCallLogsContext,
   buildEmailContext,
   buildEnrichmentContext,
@@ -202,14 +206,10 @@ Deno.serve(async (req: Request) =>
 
       // Fallback: find first contact linked to the company
       if (!contact && company?.id) {
-        const { data } = await supabase
-          .from("contacts")
-          .select("*")
-          .eq("company_id", company.id)
-          .order("created_at", { ascending: true })
-          .limit(1)
-          .single();
-        contact = data;
+        contact = await findFirstCompanyContact(
+          supabase as unknown as ContactClient,
+          company.id,
+        );
       }
 
       // ================================================================
