@@ -51,6 +51,6 @@ VALUES (
   'monthly_reports_auto_send',
   false,
   'Automatiskt utskick av månadsrapporter. Får bara skicka rapporter med quality_passed = true.',
-  'migration 20261215120000'
+  'migration 20261217120000'
 )
 ON CONFLICT (key) DO NOTHING;

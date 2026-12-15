@@ -1,4 +1,4 @@
--- Kvalitetsgrinden för månadsrapporter (20261215120000_monthly_report_quality_gate.sql).
+-- Kvalitetsgrinden för månadsrapporter (20261217120000_monthly_report_quality_gate.sql).
 --
 -- Låser fast:
 --   1. de tre nya kolumnerna och deras typer,
